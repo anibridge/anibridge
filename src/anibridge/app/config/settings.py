@@ -212,6 +212,13 @@ class AnibridgeProfileConfig(BaseModel):
             "planning instead of being skipped"
         ),
     )
+    index_based_progress: bool = Field(
+        default=False,
+        description=(
+            "Treat the highest watched episode index as progress, assuming all "
+            "earlier episodes were watched. Less accurate for libraries with gaps"
+        ),
+    )
     sync_rules: SyncRulesConfig = Field(
         default_factory=SyncRulesConfig,
         description=(

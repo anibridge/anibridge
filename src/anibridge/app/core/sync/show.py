@@ -1,7 +1,7 @@
 """Sync client for episodic shows using provider abstractions."""
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
 from datetime import datetime
 
 import msgspec
@@ -497,7 +497,9 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         mappings: Sequence[AnibridgeDescriptorMapping] | None = None,
     ) -> int | None:
         watched = self._calculate_watched_units(grandchild_items, mappings)
-        total_units = entry.media().total_units or len(grandchild_items)
+        total_units = entry.media().total_units
+        if not total_units and not self.index_based_progress:
+            total_units = len(grandchild_items)
         if total_units:
             return min(watched, total_units)
         return watched or None
@@ -565,6 +567,9 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         mappings: Sequence[AnibridgeDescriptorMapping] | None,
     ) -> int:
         """Calculate the number of watched units, taking mapping ratios into account."""
+        if self.index_based_progress:
+            return self._calculate_index_watched_units(episodes, mappings)
+
         watched_episodes = [episode for episode in episodes if episode.view_count]
         watched_count = len(watched_episodes)
         if watched_count == 0:
@@ -625,6 +630,99 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
             default=None,
         )
         return 1.0 if mapping is None else mapping.source_weight
+
+    def _calculate_index_watched_units(
+        self,
+        episodes: Sequence[LibraryEpisode],
+        mappings: Sequence[AnibridgeDescriptorMapping] | None,
+    ) -> int:
+        """Return the highest watched episode in the target entry's numbering."""
+        watched = [episode for episode in episodes if episode.view_count]
+        if not watched:
+            return 0
+        if not mappings:
+            return len(watched)
+
+        entries_by_source: dict[
+            MappingDescriptor,
+            list[AnibridgeMapping],
+        ] = defaultdict(list)
+        for descriptor_mapping in mappings:
+            entries_by_source[descriptor_mapping.source].extend(
+                descriptor_mapping.mappings
+            )
+        fallback_entries = [
+            entry for entries in entries_by_source.values() for entry in entries
+        ]
+        if not fallback_entries:
+            return len(watched)
+
+        watched_by_season: dict[int, set[int]] = defaultdict(set)
+        for episode in watched:
+            watched_by_season[episode.season_index].add(episode.index)
+
+        indexes = [
+            self._target_index_for_episode(
+                episode, entries_by_source, fallback_entries, watched_by_season
+            )
+            for episode in watched
+        ]
+        mapped = [index for index in indexes if index is not None and index >= 0]
+        # An episode that no mapping range covers still counts as one unit.
+        unmapped = sum(1 for index in indexes if index is None)
+        return max(max(mapped, default=0), unmapped)
+
+    @staticmethod
+    def _target_index_for_episode(
+        episode: LibraryEpisode,
+        entries_by_source: Mapping[MappingDescriptor, Sequence[AnibridgeMapping]],
+        fallback_entries: Sequence[AnibridgeMapping],
+        watched_by_season: Mapping[int, Set[int]],
+    ) -> int | None:
+        """Return the target index, -1 if no unit is earned, or None when unmapped."""
+        source_entries = [
+            entry
+            for descriptor in dict.fromkeys(episode.mapping_descriptors())
+            for entry in entries_by_source.get(descriptor, ())
+        ]
+        mapping = min(
+            (
+                entry
+                for entry in (source_entries or fallback_entries)
+                if entry.source_range.contains(episode.index)
+            ),
+            key=lambda entry: entry.source_range.length or float("inf"),
+            default=None,
+        )
+        if mapping is None:
+            return None
+
+        offset = episode.index - mapping.source_range.start
+        ratio = 1 if mapping.target_ratio is None else mapping.target_ratio
+        if ratio == 0:
+            # Zero-ratio stub mappings never earn a target unit.
+            return -1
+        if ratio > 1:
+            group = offset // ratio
+            first = mapping.source_range.start + group * ratio
+            watched_indexes = watched_by_season[episode.season_index]
+            if any(
+                index not in watched_indexes for index in range(first, first + ratio)
+            ):
+                return -1
+            position = group
+        elif ratio < 0:
+            span = -ratio
+            position = offset * span + span - 1
+        else:
+            position = offset
+
+        for segment in mapping.target_ranges:
+            length = segment.length
+            if length is None or position < length:
+                return segment.start + position
+            position -= length
+        return None
 
     def _debug_log_title(
         self,

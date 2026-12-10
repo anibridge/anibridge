@@ -326,6 +326,7 @@ class BridgeClient:
             full_scan=self.profile_config.full_scan,
             destructive_sync=self.profile_config.destructive_sync,
             empty_sync=self.profile_config.empty_sync,
+            index_based_progress=self.profile_config.index_based_progress,
             search_fallback_threshold=self.profile_config.search_fallback_threshold,
             batch_requests=self.profile_config.batch_requests,
             dry_run=self.profile_config.dry_run,

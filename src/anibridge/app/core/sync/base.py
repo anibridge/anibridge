@@ -79,6 +79,7 @@ class BaseSyncClient[
         full_scan: bool,
         destructive_sync: bool,
         empty_sync: bool = False,
+        index_based_progress: bool = False,
         search_fallback_threshold: int,
         batch_requests: bool,
         dry_run: bool,
@@ -111,6 +112,7 @@ class BaseSyncClient[
         self.full_scan = full_scan
         self.destructive_sync = destructive_sync
         self.empty_sync = empty_sync
+        self.index_based_progress = index_based_progress
         self.search_fallback_threshold = search_fallback_threshold
         self.batch_requests = batch_requests
         self.dry_run = dry_run

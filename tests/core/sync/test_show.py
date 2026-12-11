@@ -15,6 +15,7 @@ from anibridge.list import ListMediaType, ListStatus
 from anibridge.utils.mappings import AnibridgeDescriptorMapping
 
 import anibridge.app.core.sync.show as show_module
+from anibridge.app.config.settings import ShowProgressMode
 from anibridge.app.core.sync.show import ShowSyncClient
 from anibridge.app.core.sync.targeting import ResolvedListTarget
 from anibridge.app.models.db.animap import AnimapEntry
@@ -1989,10 +1990,12 @@ async def test_index_progress_uses_highest_watched_episode(
     """Watching only the last episode should report the last index, not 1."""
 
     show, season, episodes = build_show(view_counts=[0] * 11 + [1])
-    show_client.index_based_progress = True
+    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
     mappings = (_simple_mapping(MappingSpec(1, 12), MappingSpec(1, 12)),)
 
-    progress = await _progress(show_client, show, season, episodes, _entry(12), mappings)
+    progress = await _progress(
+        show_client, show, season, episodes, _entry(12), mappings
+    )
 
     assert progress == 12
 
@@ -2012,14 +2015,18 @@ async def test_index_progress_is_opt_in(show_client: ShowSyncClient) -> None:
 
 
 @pytest.mark.asyncio
-async def test_index_progress_applies_target_offset(show_client: ShowSyncClient) -> None:
+async def test_index_progress_applies_target_offset(
+    show_client: ShowSyncClient,
+) -> None:
     """A split-cour target numbered from 13 should map episode 12 to 24."""
 
     show, season, episodes = build_show(view_counts=[0] * 11 + [1])
-    show_client.index_based_progress = True
+    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
     mappings = (_simple_mapping(MappingSpec(1, 12), MappingSpec(13, 24)),)
 
-    progress = await _progress(show_client, show, season, episodes, _entry(24), mappings)
+    progress = await _progress(
+        show_client, show, season, episodes, _entry(24), mappings
+    )
 
     assert progress == 24
 
@@ -2031,7 +2038,7 @@ async def test_index_progress_ignores_zero_ratio_stub(
     """A `|0` stub mapping never earns a unit."""
 
     show, season, episodes = build_show(view_counts=[0, 0, 0, 0, 1, 0])
-    show_client.index_based_progress = True
+    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
     mappings = (
         make_descriptor_mapping(
             descriptor=("anilist", "1", None),
@@ -2039,7 +2046,9 @@ async def test_index_progress_ignores_zero_ratio_stub(
         ),
     )
 
-    progress = await _progress(show_client, show, season, episodes, _entry(18), mappings)
+    progress = await _progress(
+        show_client, show, season, episodes, _entry(18), mappings
+    )
 
     assert progress == 0
 
@@ -2051,7 +2060,7 @@ async def test_index_progress_waits_for_full_ratio_group(
     """A collapsed group is credited only once every source episode is watched."""
 
     show, season, episodes = build_show(view_counts=[1, 0, 0, 0])
-    show_client.index_based_progress = True
+    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
     mappings = (
         make_descriptor_mapping(
             descriptor=("anilist", "1", None),
@@ -2059,9 +2068,7 @@ async def test_index_progress_waits_for_full_ratio_group(
             target_ranges=((MappingSpec(1, 12, ratio=2),),),
         ),
     )
-    partial = await _progress(
-        show_client, show, season, episodes, _entry(12), mappings
-    )
+    partial = await _progress(show_client, show, season, episodes, _entry(12), mappings)
 
     episodes[1]._view_count = 1
     complete = await _progress(
@@ -2079,7 +2086,7 @@ async def test_index_progress_supports_open_ended_target(
     """An open-ended target range keeps counting upward."""
 
     show, season, episodes = build_show(view_counts=[1, 1, 1])
-    show_client.index_based_progress = True
+    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
     mappings = (_simple_mapping(MappingSpec(1, None), MappingSpec(1001, None)),)
 
     progress = await _progress(
@@ -2096,10 +2103,12 @@ async def test_index_progress_falls_back_to_count_past_target_range(
     """An episode beyond every target range falls back to the old count floor."""
 
     show, season, episodes = build_show(view_counts=[0] * 13 + [1])
-    show_client.index_based_progress = True
+    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
     mappings = (_simple_mapping(MappingSpec(1, None), MappingSpec(1, 12)),)
 
-    progress = await _progress(show_client, show, season, episodes, _entry(12), mappings)
+    progress = await _progress(
+        show_client, show, season, episodes, _entry(12), mappings
+    )
 
     assert progress == 1
 
@@ -2111,7 +2120,7 @@ async def test_index_progress_walks_multiple_target_segments(
     """Non-contiguous target segments are walked in order."""
 
     show, season, episodes = build_show(view_counts=[0, 0, 1])
-    show_client.index_based_progress = True
+    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
     mappings = (
         make_descriptor_mapping(
             descriptor=("anilist", "1", None),
@@ -2126,11 +2135,13 @@ async def test_index_progress_walks_multiple_target_segments(
 
 
 @pytest.mark.asyncio
-async def test_index_progress_expands_negative_ratio(show_client: ShowSyncClient) -> None:
+async def test_index_progress_expands_negative_ratio(
+    show_client: ShowSyncClient,
+) -> None:
     """One source episode covering several target units reports the last unit."""
 
     show, season, episodes = build_show(view_counts=[1, 0])
-    show_client.index_based_progress = True
+    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
     mappings = (
         make_descriptor_mapping(
             descriptor=("anilist", "1", None),
@@ -2155,10 +2166,12 @@ async def test_index_progress_episode_index_zero_falls_back(
 
     show, season, episodes = build_show(view_counts=[1, 0])
     episodes[0].index = 0
-    show_client.index_based_progress = True
+    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
     mappings = (_simple_mapping(MappingSpec(1, 12), MappingSpec(1, 12)),)
 
-    progress = await _progress(show_client, show, season, episodes, _entry(12), mappings)
+    progress = await _progress(
+        show_client, show, season, episodes, _entry(12), mappings
+    )
 
     assert progress == 1
 
@@ -2170,7 +2183,7 @@ async def test_index_progress_without_mappings_returns_count(
     """No mappings means the old count is the only sensible answer."""
 
     show, season, episodes = build_show(view_counts=[1, 1, 0])
-    show_client.index_based_progress = True
+    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
 
     progress = await _progress(show_client, show, season, episodes, _entry(12), ())
 
@@ -2184,10 +2197,12 @@ async def test_index_progress_is_not_clamped_without_total_units(
     """An unknown entry length must not clamp an absolute index to the slice."""
 
     show, season, episodes = build_show(view_counts=[0] * 14 + [1])
-    show_client.index_based_progress = True
+    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
     mappings = (_simple_mapping(MappingSpec(1, 15), MappingSpec(1156, 1170)),)
 
-    progress = await _progress(show_client, show, season, episodes, _entry(None), mappings)
+    progress = await _progress(
+        show_client, show, season, episodes, _entry(None), mappings
+    )
 
     assert progress == 1170
 
@@ -2225,7 +2240,7 @@ async def test_index_progress_separates_episode_indexes_by_season(
         )
         for i in (1, 2)
     ]
-    show_client.index_based_progress = True
+    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
     mappings = (
         make_descriptor_mapping(
             descriptor=("anilist", "1", None),
@@ -2238,13 +2253,14 @@ async def test_index_progress_separates_episode_indexes_by_season(
 
     entries_by_source: defaultdict = defaultdict(list)
     for descriptor_mapping in mappings:
-        entries_by_source[descriptor_mapping.source].extend(
-            descriptor_mapping.mappings
-        )
+        entries_by_source[descriptor_mapping.source].extend(descriptor_mapping.mappings)
     fallback = [entry for entries in entries_by_source.values() for entry in entries]
 
     index = ShowSyncClient._target_index_for_episode(
-        s1_eps[0], entries_by_source, fallback, {1: set(), 2: {1, 2}}
+        s1_eps[0],
+        entries_by_source,
+        fallback,
+        {1: set(), 2: {episode.index for episode in s2_eps}},
     )
 
     assert index == -1
@@ -2258,7 +2274,7 @@ async def test_index_progress_marks_completed_on_last_episode(
 
     show, season, episodes = build_show(view_counts=[0] * 11 + [1])
     entry = _entry(12)
-    show_client.index_based_progress = True
+    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
     mappings = (_simple_mapping(MappingSpec(1, 12), MappingSpec(1, 12)),)
 
     status = await show_client._calculate_status(

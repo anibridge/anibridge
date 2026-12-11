@@ -15,6 +15,7 @@ from anibridge.utils.mappings import (
 )
 from anibridge.utils.types import MappingDescriptor
 
+from anibridge.app.config.settings import ShowProgressMode
 from anibridge.app.core.sync.base import BaseSyncClient
 from anibridge.app.core.sync.stats import ItemIdentifier
 from anibridge.app.core.sync.targeting import (
@@ -56,6 +57,10 @@ type _SeasonPayload = tuple[
 
 class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode]):
     """Synchronize show items between a library provider and a list provider."""
+
+    @property
+    def _uses_episode_numbers(self) -> bool:
+        return self.show_progress_mode is ShowProgressMode.BY_NUMBER
 
     async def clear_cache(self) -> None:
         """Clear all sync client caches."""
@@ -498,7 +503,7 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
     ) -> int | None:
         watched = self._calculate_watched_units(grandchild_items, mappings)
         total_units = entry.media().total_units
-        if not total_units and not self.index_based_progress:
+        if not total_units and not self._uses_episode_numbers:
             total_units = len(grandchild_items)
         if total_units:
             return min(watched, total_units)
@@ -567,7 +572,7 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         mappings: Sequence[AnibridgeDescriptorMapping] | None,
     ) -> int:
         """Calculate the number of watched units, taking mapping ratios into account."""
-        if self.index_based_progress:
+        if self._uses_episode_numbers:
             return self._calculate_index_watched_units(episodes, mappings)
 
         watched_episodes = [episode for episode in episodes if episode.view_count]

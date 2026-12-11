@@ -13,6 +13,7 @@ from anibridge.app.config.settings import (
     AnibridgeProfileConfig,
     BasicAuthConfig,
     ScanMode,
+    ShowProgressMode,
     SyncField,
     SyncRulesConfig,
     SyncRuleTemplateId,
@@ -124,6 +125,25 @@ def test_config_profile_inherits_global_values() -> None:
     profile = config.get_profile("primary")
 
     assert profile.library_provider_config["plex"]["url"] == "http://global"
+
+
+def test_show_progress_mode_defaults_and_profile_overrides() -> None:
+    assert AnibridgeProfileConfig().show_progress_mode is ShowProgressMode.BY_COUNT
+
+    config = AnibridgeConfig.model_validate(
+        {
+            "global_config": {"show_progress_mode": "by_number"},
+            "profiles": {
+                "inherited": {},
+                "counted": {"show_progress_mode": "by_count"},
+            },
+        }
+    )
+
+    assert (
+        config.get_profile("inherited").show_progress_mode is ShowProgressMode.BY_NUMBER
+    )
+    assert config.get_profile("counted").show_progress_mode is ShowProgressMode.BY_COUNT
 
 
 def test_provider_config_merges_one_level_per_namespace() -> None:

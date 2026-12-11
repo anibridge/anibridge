@@ -1,7 +1,7 @@
 """Translate season-local episode indexes through ordered mapping ranges."""
 
-from collections import defaultdict
-from collections.abc import Sequence
+from collections import Counter, defaultdict
+from collections.abc import Iterator, Sequence, Set
 
 from anibridge.utils.mappings import AnibridgeDescriptorMapping, AnibridgeMapping
 from anibridge.utils.types import MappingDescriptor
@@ -57,26 +57,56 @@ class EpisodeIndexMap:
             first = last = (offset + 1) // ratio - 1
             if last < 0:
                 return 0
-        elif ratio < 0:
-            span = -ratio
-            first = offset * span
-            last = first + span - 1
         else:
-            first = last = offset
+            first, last = self._expanded_span(offset, ratio)
 
-        highest: int | None = None
+        return max(
+            (end for _, end in self._target_spans(rule, first, last)), default=None
+        )
+
+    def observed_target_spans(
+        self, watched_indexes: Set[int]
+    ) -> Iterator[tuple[int, int]]:
+        """Yield inclusive target spans backed by observed watches."""
+        groups: Counter[tuple[AnibridgeMapping, int]] = Counter()
+        for index in watched_indexes:
+            rule = self._rule_for(index)
+            if rule is None or rule.target_ratio == 0:
+                continue
+
+            offset = index - rule.source_range.start
+            ratio = rule.target_ratio or 1
+            if ratio > 1:
+                group = offset // ratio
+                key = (rule, group)
+                groups[key] += 1
+                if groups[key] != ratio:
+                    continue
+                first = last = group
+            else:
+                first, last = self._expanded_span(offset, ratio)
+            yield from self._target_spans(rule, first, last)
+
+    @staticmethod
+    def _expanded_span(offset: int, ratio: int) -> tuple[int, int]:
+        span = max(1, -ratio)
+        return offset * span, (offset + 1) * span - 1
+
+    @staticmethod
+    def _target_spans(
+        rule: AnibridgeMapping, first: int, last: int
+    ) -> Iterator[tuple[int, int]]:
         for segment in rule.target_ranges:
             length = segment.length
             if length is None or first < length:
-                reached = segment.start + (
-                    last if length is None else min(last, length - 1)
+                yield (
+                    segment.start + max(first, 0),
+                    segment.start + (last if length is None else min(last, length - 1)),
                 )
-                highest = reached if highest is None else max(highest, reached)
             if length is None or last < length:
                 break
             first -= length
             last -= length
-        return highest
 
     def _rule_for(self, index: int) -> AnibridgeMapping | None:
         return next(

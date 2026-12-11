@@ -2062,7 +2062,111 @@ async def test_index_progress_multiple_seasons_without_mappings_returns_count(
     show, seasons, episodes = build_multi_season_show()
     show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
 
-    assert await _progress(show_client, show, seasons[0], episodes, _entry(12), ()) == 4
+    entry = _entry(12)
+    entry.progress = 2
+    assert await _progress(show_client, show, seasons[0], episodes, entry, ()) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "full_scan", [False, True], ids=["new-season-watch", "full-scan"]
+)
+async def test_index_progress_preserves_existing_progress_on_count_fallback(
+    show_client: ShowSyncClient, sync_db: AnibridgeDb, full_scan: bool
+) -> None:
+    """A second unmapped season must not overwrite progress in target numbering."""
+    show, _, episodes = build_multi_season_show()
+    show._mapping_descriptors = (("anilist", "1", None),)
+    episodes[0].index, episodes[1].index = 11, 12
+    episodes[0]._view_count = episodes[2]._view_count = episodes[3]._view_count = 0
+    entry = _configure_index_target(show_client, 12)
+
+    await show_client.process_media(cast(LibraryShowProtocol, show))
+    assert (entry.progress, entry.status) == (12, ListStatus.COMPLETED)
+
+    await show_client.clear_cache()
+    show_client.full_scan = full_scan
+    if not full_scan:
+        episodes[2]._view_count = 1
+    await show_client.process_media(cast(LibraryShowProtocol, show))
+
+    assert (entry.progress, entry.status) == (12, ListStatus.COMPLETED)
+
+
+@pytest.mark.asyncio
+async def test_index_progress_can_correct_existing_progress_with_known_numbering(
+    show_client: ShowSyncClient, sync_db: AnibridgeDb
+) -> None:
+    """The count fallback guard must not prevent a correction in known numbering."""
+    show, _, episodes = build_show(
+        view_counts=[1], show_kwargs={"mapping_descriptors": [("anilist", "1", None)]}
+    )
+    episodes[0].index = 11
+    entry = _configure_index_target(show_client, 12, status=ListStatus.COMPLETED)
+    entry.progress = 12
+
+    await show_client.process_media(cast(LibraryShowProtocol, show))
+
+    assert entry.progress == 11
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("views", "prior_repeats"), [(3, None), (3, 1), (1, 2)])
+async def test_index_progress_does_not_infer_repeats_from_only_the_last_episode(
+    show_client: ShowSyncClient,
+    sync_db: AnibridgeDb,
+    views: int,
+    prior_repeats: int | None,
+) -> None:
+    """Inferred completion must neither add nor remove unverified repeats."""
+    show, _, episodes = build_show(
+        view_counts=[views],
+        show_kwargs={"mapping_descriptors": [("anilist", "1", None)]},
+    )
+    episodes[0].index = 12
+    entry = _configure_index_target(show_client, 12)
+    entry.repeats = prior_repeats
+    show_client.destructive_sync = True
+
+    await show_client.process_media(cast(LibraryShowProtocol, show))
+
+    assert (entry.progress, entry.status, entry.repeats) == (
+        12,
+        ListStatus.COMPLETED,
+        prior_repeats,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("views", "expected"), [((0, 2, 0, 2), None), ((2, 2, 2, 2), 1)]
+)
+async def test_index_progress_counts_repeats_only_with_complete_mapped_coverage(
+    show_client: ShowSyncClient,
+    sync_db: AnibridgeDb,
+    monkeypatch: pytest.MonkeyPatch,
+    views: tuple[int, ...],
+    expected: int | None,
+) -> None:
+    """A collapsed target episode is only observed when all its parts were watched."""
+    scoped = ("tvdb_show", "1", "s1")
+    show, _, _ = build_show(
+        view_counts=views, season_kwargs={"mapping_descriptors": [scoped]}
+    )
+    entry = _configure_index_target(show_client, 2)
+    monkeypatch.setattr(
+        show_client.animap_client,
+        "resolve_edges_grouped",
+        lambda *args, **kwargs: {("anilist", "1", None): {scoped: [("1-4", "1-2|2")]}},
+    )
+
+    await show_client.process_media(cast(LibraryShowProtocol, show))
+
+    assert (entry.progress, entry.status, entry.repeats) == (
+        2,
+        ListStatus.COMPLETED,
+        expected,
+    )
 
 
 @pytest.mark.asyncio

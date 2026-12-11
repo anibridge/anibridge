@@ -1,7 +1,7 @@
 """Sync client for episodic shows using provider abstractions."""
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 
 import msgspec
@@ -418,7 +418,9 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         entry: ListEntry,
         mappings: Sequence[AnibridgeDescriptorMapping] | None = None,
     ) -> ListStatus | None:
-        watched_units = self._calculate_watched_units(item, grandchild_items, mappings)
+        watched_units = self._calculate_watched_units(
+            item, grandchild_items, entry, mappings
+        )
         watched_episode_count = sum(
             1 for episode in grandchild_items if episode.view_count
         )
@@ -495,7 +497,7 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         entry: ListEntry,
         mappings: Sequence[AnibridgeDescriptorMapping] | None = None,
     ) -> int | None:
-        watched = self._calculate_watched_units(item, grandchild_items, mappings)
+        watched = self._calculate_watched_units(item, grandchild_items, entry, mappings)
         total_units = entry.media().total_units
         if not total_units and not self._uses_episode_numbers:
             total_units = len(grandchild_items)
@@ -515,7 +517,18 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         view_counts = [
             episode.view_count for episode in grandchild_items if episode.view_count
         ]
-        return min(view_counts) - 1 if view_counts else None
+        repeats = min(view_counts) - 1 if view_counts else None
+        if self._uses_episode_numbers and repeats != entry.repeats:
+            total_units = entry.media().total_units
+            if (
+                total_units is None
+                or total_units <= 0
+                or not self._has_observed_watch_coverage(
+                    item, grandchild_items, mappings, total_units
+                )
+            ):
+                return entry.repeats
+        return repeats
 
     async def _calculate_started_at(
         self,
@@ -564,11 +577,14 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         self,
         item: LibraryShow,
         episodes: Sequence[LibraryEpisode],
+        entry: ListEntry,
         mappings: Sequence[AnibridgeDescriptorMapping] | None,
     ) -> int:
         """Calculate the number of watched units, taking mapping ratios into account."""
         if self._uses_episode_numbers:
-            return self._calculate_index_watched_units(item, episodes, mappings)
+            return self._calculate_index_watched_units(
+                item, episodes, mappings, current_progress=entry.progress or 0
+            )
 
         watched_episodes = [episode for episode in episodes if episode.view_count]
         watched_count = len(watched_episodes)
@@ -636,38 +652,29 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         item: LibraryShow,
         episodes: Sequence[LibraryEpisode],
         mappings: Sequence[AnibridgeDescriptorMapping] | None,
+        *,
+        current_progress: int,
     ) -> int:
-        """Return the highest watched episode in the target entry's numbering."""
-        watched_by_season: dict[int, list[int]] = defaultdict(list)
-        for episode in episodes:
-            indexes = watched_by_season[episode.season_index]
-            if episode.view_count:
-                indexes.append(episode.index)
-
+        """Project watched indexes without regressing on an ambiguous count fallback."""
+        watched_by_season = self._watched_indexes_by_season(episodes)
         if not any(watched_by_season.values()):
             return 0
 
-        descriptors_by_season = (
-            {
-                payload.season.index: payload.descriptors
-                for payload in self._wanted_season_payloads(item)
-            }
-            if mappings
-            else {}
+        index_maps = self._index_maps_by_season(
+            item, watched_by_season.keys(), mappings
         )
-        highest_index = unmapped_count = 0
+        highest_index = unmapped_count = progress_floor = 0
         for season_index, watched in watched_by_season.items():
             if not watched:
                 continue
-            index_map = EpisodeIndexMap(
-                descriptors_by_season.get(season_index, ()), mappings or ()
-            )
+            index_map = index_maps.get(season_index)
             if not index_map:
                 if watched_by_season.keys() == {1}:
                     last_watched = max(watched)
                     return last_watched if last_watched > 0 else len(watched)
                 if season_index != 0:
                     unmapped_count += len(watched)
+                    progress_floor = current_progress
                 continue
 
             for source_index in watched:
@@ -676,7 +683,60 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
                     unmapped_count += 1
                 else:
                     highest_index = max(highest_index, target_index)
-        return max(highest_index, unmapped_count)
+        return max(highest_index, unmapped_count, progress_floor)
+
+    def _has_observed_watch_coverage(
+        self,
+        item: LibraryShow,
+        episodes: Sequence[LibraryEpisode],
+        mappings: Sequence[AnibridgeDescriptorMapping] | None,
+        total_units: int,
+    ) -> bool:
+        """Check that observed watches cover every target episode."""
+        watched_by_season = self._watched_indexes_by_season(episodes)
+        index_maps = self._index_maps_by_season(
+            item, watched_by_season.keys(), mappings
+        )
+        spans: list[tuple[int, int]] = []
+        for season_index, watched in watched_by_season.items():
+            if index_map := index_maps.get(season_index):
+                spans.extend(index_map.observed_target_spans(set(watched)))
+            elif watched_by_season.keys() == {1}:
+                spans.extend((index, index) for index in watched)
+
+        next_episode = 1
+        for start, end in sorted(spans):
+            if start > next_episode:
+                break
+            next_episode = max(next_episode, end + 1)
+            if next_episode > total_units:
+                return True
+        return False
+
+    @staticmethod
+    def _watched_indexes_by_season(
+        episodes: Sequence[LibraryEpisode],
+    ) -> dict[int, list[int]]:
+        watched_by_season: dict[int, list[int]] = defaultdict(list)
+        for episode in episodes:
+            indexes = watched_by_season[episode.season_index]
+            if episode.view_count:
+                indexes.append(episode.index)
+        return watched_by_season
+
+    def _index_maps_by_season(
+        self,
+        item: LibraryShow,
+        season_indexes: Collection[int],
+        mappings: Sequence[AnibridgeDescriptorMapping] | None,
+    ) -> dict[int, EpisodeIndexMap]:
+        if not mappings:
+            return {}
+        return {
+            payload.season.index: EpisodeIndexMap(payload.descriptors, mappings)
+            for payload in self._wanted_season_payloads(item)
+            if payload.season.index in season_indexes
+        }
 
     def _debug_log_title(
         self,

@@ -98,6 +98,8 @@ def _build_mappings_by_target(
         MappingDescriptor,
         dict[MappingDescriptor, list[tuple[str, str | None]]],
     ],
+    *,
+    include_exclusions: bool,
 ) -> dict[MappingDescriptor, dict[MappingDescriptor, AnibridgeDescriptorMapping]]:
     """Convert grouped animap edges into explicit descriptor mappings."""
     mappings_by_target: dict[
@@ -118,11 +120,12 @@ def _build_mappings_by_target(
                     source_range=source_range,
                     target_ranges=destination_range,
                 )
-            descriptor_mapping.mappings[:] = [
-                mapping_entry
-                for mapping_entry in descriptor_mapping.mappings
-                if mapping_entry.target_ratio != 0
-            ]
+            if not include_exclusions:
+                descriptor_mapping.mappings[:] = [
+                    mapping_entry
+                    for mapping_entry in descriptor_mapping.mappings
+                    if mapping_entry.target_ratio != 0
+                ]
             if descriptor_mapping.mappings:
                 source_map[source_descriptor] = descriptor_mapping
         if source_map:
@@ -135,6 +138,7 @@ async def resolve_list_targets_batch(
     animap_client: AnimapClient,
     list_provider: ListProvider,
     descriptor_sets: Sequence[Sequence[MappingDescriptor]],
+    include_exclusions: bool = False,
 ) -> list[tuple[ResolvedListTarget, ...]]:
     """Resolve mapping descriptors into deterministic list targets."""
     normalized: list[tuple[MappingDescriptor, ...]] = []
@@ -151,7 +155,9 @@ async def resolve_list_targets_batch(
         tuple(all_descriptors),
         target_providers=list_provider.MAPPING_PROVIDERS,
     )
-    mappings_by_target = _build_mappings_by_target(grouped_edges)
+    mappings_by_target = _build_mappings_by_target(
+        grouped_edges, include_exclusions=include_exclusions
+    )
 
     direct_targets = {
         descriptor

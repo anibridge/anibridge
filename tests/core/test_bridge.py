@@ -12,7 +12,7 @@ import pytest
 from litestar.connection.request import Request
 
 import anibridge.app.core.bridge as bridge_module
-from anibridge.app.config.settings import SyncRulesConfig
+from anibridge.app.config.settings import ShowProgressMode, SyncRulesConfig
 from anibridge.app.core.bridge import BridgeClient
 from anibridge.app.core.sync.stats import ItemIdentifier, SyncStats
 from anibridge.app.exceptions import MediaTypeError
@@ -214,6 +214,7 @@ def _make_bridge_client(
         "sync_rules": SyncRulesConfig(),
         "full_scan": False,
         "empty_sync": False,
+        "show_progress_mode": ShowProgressMode.BY_COUNT,
         "destructive_sync": False,
         "search_fallback_threshold": -1,
         "batch_requests": False,
@@ -857,6 +858,38 @@ async def test_sync_updates_last_synced_and_progress(
 
     assert client.last_synced is not None
     assert client.current_sync is None
+
+
+@pytest.mark.asyncio
+async def test_sync_passes_progress_mode_only_to_show_client(
+    in_memory_db, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The profile setting should configure show sync but not movie sync."""
+    movie_kwargs: dict[str, Any] = {}
+    show_kwargs: dict[str, Any] = {}
+
+    def movie_sync(**kwargs: Any) -> FakeSyncClient:
+        movie_kwargs.update(kwargs)
+        return FakeSyncClient()
+
+    def show_sync(**kwargs: Any) -> FakeSyncClient:
+        show_kwargs.update(kwargs)
+        return FakeSyncClient()
+
+    monkeypatch.setattr(bridge_module, "MovieSyncClient", movie_sync)
+    monkeypatch.setattr(bridge_module, "ShowSyncClient", show_sync)
+    client = _make_bridge_client(
+        monkeypatch=monkeypatch,
+        tmp_path=tmp_path,
+        provider=FakeLibraryProvider(sections=[], items_by_section={}),
+        list_provider=FakeListProvider(backup_payload=""),
+        show_progress_mode=ShowProgressMode.BY_NUMBER,
+    )
+
+    await client.sync()
+
+    assert show_kwargs["show_progress_mode"] is ShowProgressMode.BY_NUMBER
+    assert "show_progress_mode" not in movie_kwargs
 
 
 @pytest.mark.asyncio

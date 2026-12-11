@@ -37,6 +37,7 @@ __all__ = [
     "AnibridgeProfileConfig",
     "LogLevel",
     "ScanMode",
+    "ShowProgressMode",
     "SyncField",
     "SyncRuleDefinition",
     "SyncRuleTemplateId",
@@ -100,6 +101,13 @@ class ScanMode(BaseStrEnum):
     PERIODIC = "periodic"
     POLL = "poll"
     WEBHOOK = "webhook"
+
+
+class ShowProgressMode(BaseStrEnum):
+    """How watched episodes contribute to show progress."""
+
+    BY_COUNT = "by_count"
+    BY_NUMBER = "by_number"
 
 
 class BasicAuthConfig(BaseModel):
@@ -210,6 +218,14 @@ class AnibridgeProfileConfig(BaseModel):
         description=(
             "When enabled, entries with no watch activity/history are synced as "
             "planning instead of being skipped"
+        ),
+    )
+    show_progress_mode: ShowProgressMode = Field(
+        default=ShowProgressMode.BY_COUNT,
+        description=(
+            "Count watched episodes (by_count) or use the highest watched episode "
+            "number for progress and completion (by_number), assuming earlier "
+            "episodes were watched."
         ),
     )
     sync_rules: SyncRulesConfig = Field(

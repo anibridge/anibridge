@@ -1,7 +1,7 @@
 """Sync client for episodic shows using provider abstractions."""
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 
 import msgspec
@@ -17,6 +17,7 @@ from anibridge.utils.types import MappingDescriptor
 
 from anibridge.app.config.settings import ShowProgressMode
 from anibridge.app.core.sync.base import BaseSyncClient
+from anibridge.app.core.sync.episode_index import EpisodeIndexMap
 from anibridge.app.core.sync.stats import ItemIdentifier
 from anibridge.app.core.sync.targeting import (
     ResolvedListTarget,
@@ -40,19 +41,15 @@ class _SeasonGroup(msgspec.Struct):
     ]
 
 
-class _ResolvedSeasonTargets(msgspec.Struct):
-    season_index: int
+class _SeasonPayload(msgspec.Struct, frozen=True):
     season: LibrarySeason
     episodes: tuple[LibraryEpisode, ...]
-    targets: tuple[ResolvedListTarget, ...]
+    descriptors: tuple[MappingDescriptor, ...]
 
 
-type _SeasonPayload = tuple[
-    int,
-    LibrarySeason,
-    tuple[LibraryEpisode, ...],
-    tuple[MappingDescriptor, ...],
-]
+class _ResolvedSeasonTargets(msgspec.Struct):
+    payload: _SeasonPayload
+    targets: dict[str, ResolvedListTarget]
 
 
 class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode]):
@@ -79,15 +76,11 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         """Resolve deterministic mapping targets for a show."""
         groups: dict[str, _SeasonGroup] = {}
 
-        for resolved in await self._resolve_season_targets(item):
-            viable_targets = self._resolve_active_targets(
-                item=item,
-                season=resolved.season,
-                season_episodes=resolved.episodes,
-                resolved_targets=resolved.targets,
-            )
+        resolved_seasons = await self._resolve_season_targets(item)
+        for season_index, resolved in resolved_seasons.items():
+            viable_targets = self._resolve_active_targets(item, resolved)
             self._untrack_skipped_episodes(
-                season_episodes=resolved.episodes,
+                season_episodes=resolved.payload.episodes,
                 viable_targets=viable_targets,
                 resolved_targets=resolved.targets,
             )
@@ -99,8 +92,8 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
                 media_key = entry.media().key
                 if (group := groups.get(media_key)) is None:
                     groups[media_key] = _SeasonGroup(
-                        child_item=resolved.season,
-                        first_index=resolved.season_index,
+                        child_item=resolved.payload.season,
+                        first_index=season_index,
                         episodes=filtered,
                         entry=entry,
                         media_key=media_key,
@@ -111,10 +104,10 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
                     )
                     continue
 
-                if resolved.season_index < group.first_index:
+                if season_index < group.first_index:
                     group.child_item, group.first_index = (
-                        resolved.season,
-                        resolved.season_index,
+                        resolved.payload.season,
+                        season_index,
                     )
                 group.episodes.extend(filtered)
                 group.entry = entry
@@ -124,6 +117,42 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
                         mapping_rule,
                     )
 
+        return self._grouped_targets(groups)
+
+    async def resolve_search_targets(
+        self, item: LibraryShow
+    ) -> Sequence[tuple[LibrarySeason, Sequence[LibraryEpisode], SyncTarget]]:
+        """Resolve explicit search fallback targets for a show."""
+        groups: dict[str, _SeasonGroup] = {}
+        for payload in self._wanted_season_payloads(item):
+            season = payload.season
+            entry = await self.search_media(item, season)
+            if entry is None:
+                continue
+
+            self._cache.cache_entry(entry)
+            media_key = entry.media().key
+            if (group := groups.get(media_key)) is None:
+                groups[media_key] = _SeasonGroup(
+                    child_item=season,
+                    first_index=season.index,
+                    episodes=list(payload.episodes),
+                    entry=entry,
+                    media_key=media_key,
+                    mappings={},
+                )
+                continue
+
+            if season.index < group.first_index:
+                group.child_item, group.first_index = season, season.index
+            group.episodes.extend(payload.episodes)
+
+        return self._grouped_targets(groups)
+
+    @staticmethod
+    def _grouped_targets(
+        groups: Mapping[str, _SeasonGroup],
+    ) -> tuple[tuple[LibrarySeason, Sequence[LibraryEpisode], SyncTarget], ...]:
         return tuple(
             (
                 group.child_item,
@@ -134,52 +163,6 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
                     list_media_key=group.media_key,
                     entry=group.entry,
                     mappings=tuple(group.mappings.values()),
-                ),
-            )
-            for group in sorted(groups.values(), key=lambda g: g.first_index)
-        )
-
-    async def resolve_search_targets(
-        self, item: LibraryShow
-    ) -> Sequence[tuple[LibrarySeason, Sequence[LibraryEpisode], SyncTarget]]:
-        """Resolve explicit search fallback targets for a show."""
-        groups: dict[str, _SeasonGroup] = {}
-        for (
-            season_index,
-            season,
-            episodes,
-            _descriptors,
-        ) in self._wanted_season_payloads(item):
-            entry = await self.search_media(item, season)
-            if entry is None:
-                continue
-
-            self._cache.cache_entry(entry)
-            media_key = entry.media().key
-            if (group := groups.get(media_key)) is None:
-                groups[media_key] = _SeasonGroup(
-                    child_item=season,
-                    first_index=season_index,
-                    episodes=list(episodes),
-                    entry=entry,
-                    media_key=media_key,
-                    mappings={},
-                )
-                continue
-
-            if season_index < group.first_index:
-                group.child_item, group.first_index = season, season_index
-            group.episodes.extend(episodes)
-
-        return tuple(
-            (
-                group.child_item,
-                tuple(
-                    sorted(group.episodes, key=lambda ep: (ep.season_index, ep.index))
-                ),
-                SyncTarget(
-                    list_media_key=group.media_key,
-                    entry=group.entry,
                 ),
             )
             for group in sorted(groups.values(), key=lambda g: g.first_index)
@@ -260,9 +243,9 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
 
     async def _collect_prefetch_keys(self, item: LibraryShow) -> Sequence[str]:
         collected = {
-            str(target.list_media_key)
-            for resolved in await self._resolve_season_targets(item)
-            for target in resolved.targets
+            key
+            for resolved in (await self._resolve_season_targets(item)).values()
+            for key in resolved.targets
         }
         return tuple(sorted(collected))
 
@@ -278,65 +261,51 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
             if episode.season_index in seasons:
                 episodes_by_season[episode.season_index].append(episode)
 
+        show_descriptors = item.mapping_descriptors()
         return tuple(
-            (
-                season_index,
-                seasons[season_index],
-                tuple(episodes_by_season[season_index]),
-                (
-                    *seasons[season_index].mapping_descriptors(),
-                    *item.mapping_descriptors(),
+            _SeasonPayload(
+                season=season,
+                episodes=tuple(episodes_by_season[season.index]),
+                descriptors=tuple(
+                    dict.fromkeys((*season.mapping_descriptors(), *show_descriptors))
                 ),
             )
-            for season_index in sorted(seasons)
-            if episodes_by_season.get(season_index)
+            for season in sorted(seasons.values(), key=lambda season: season.index)
+            if episodes_by_season.get(season.index)
         )
 
     @lru_cache(maxsize=32)
     async def _resolve_season_targets(
         self, item: LibraryShow
-    ) -> tuple[_ResolvedSeasonTargets, ...]:
+    ) -> dict[int, _ResolvedSeasonTargets]:
         """Resolve mapping targets for each eligible season once per cache cycle."""
         season_payloads = self._wanted_season_payloads(item)
         if not season_payloads:
-            return ()
+            return {}
 
         resolved_batches = await resolve_list_targets_batch(
             animap_client=self.animap_client,
             list_provider=self.list_provider,
-            descriptor_sets=[payload[3] for payload in season_payloads],
+            descriptor_sets=[payload.descriptors for payload in season_payloads],
+            include_exclusions=self._uses_episode_numbers,
         )
-        return tuple(
-            _ResolvedSeasonTargets(
-                season_index=season_index,
-                season=season,
-                episodes=season_episodes,
-                targets=resolved_targets,
+        return {
+            payload.season.index: _ResolvedSeasonTargets(
+                payload=payload,
+                targets={target.list_media_key: target for target in targets},
             )
-            for (season_index, season, season_episodes, _), resolved_targets in zip(
-                season_payloads,
-                resolved_batches,
-                strict=False,
-            )
-        )
+            for payload, targets in zip(season_payloads, resolved_batches, strict=False)
+        }
 
     def _resolve_active_targets(
         self,
-        *,
         item: LibraryShow,
-        season: LibrarySeason,
-        season_episodes: Sequence[LibraryEpisode],
-        resolved_targets: Sequence[ResolvedListTarget],
+        resolved: _ResolvedSeasonTargets,
     ) -> list[tuple[ResolvedListTarget, list[LibraryEpisode]]]:
         """Return resolved targets whose mapped episodes should be considered."""
-        active_targets: list[tuple[ResolvedListTarget, list[LibraryEpisode]]] = []
-        for target in resolved_targets:
-            filtered = self._episodes_for_target(
-                item=item,
-                season=season,
-                season_episodes=season_episodes,
-                target=target,
-            )
+        active_targets = []
+        for target in resolved.targets.values():
+            filtered = self._episodes_for_target(item, resolved.payload, target)
             if filtered:
                 active_targets.append((target, filtered))
         return active_targets
@@ -346,7 +315,7 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         *,
         season_episodes: Sequence[LibraryEpisode],
         viable_targets: Sequence[tuple[ResolvedListTarget, list[LibraryEpisode]]],
-        resolved_targets: Sequence[ResolvedListTarget],
+        resolved_targets: Mapping[str, ResolvedListTarget],
     ) -> None:
         """Remove mapped episodes from stats when they were excluded from sync."""
         if not resolved_targets:
@@ -363,20 +332,29 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
 
     def _episodes_for_target(
         self,
-        *,
         item: LibraryShow,
-        season: LibrarySeason,
-        season_episodes: Sequence[LibraryEpisode],
+        payload: _SeasonPayload,
         target: ResolvedListTarget,
     ) -> list[LibraryEpisode]:
         """Return episodes that should be considered for a resolved target."""
-        filtered = self._filter_episodes_by_ranges(
-            season_episodes,
-            target.mappings,
-        )
+        if not self._uses_episode_numbers:
+            filtered = self._filter_episodes_by_ranges(
+                payload.episodes, target.mappings
+            )
+        elif target.mappings:
+            index_map = EpisodeIndexMap(payload.descriptors, target.mappings)
+            filtered = [
+                episode
+                for episode in payload.episodes
+                if index_map.includes(episode.index)
+            ]
+        else:
+            filtered = list(payload.episodes) if payload.season.index != 0 else []
         if not filtered:
             return []
-        if self._should_skip_inactive_mapping_range(item, season, filtered, target):
+        if self._should_skip_inactive_mapping_range(
+            item, payload.season, filtered, target
+        ):
             return []
         return filtered
 
@@ -423,34 +401,33 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         entry: ListEntry,
         mappings: Sequence[AnibridgeDescriptorMapping] | None = None,
     ) -> ListStatus | None:
-        watched_units = self._calculate_watched_units(grandchild_items, mappings)
+        watched_units = self._calculate_watched_units(item, grandchild_items, mappings)
         watched_episode_count = sum(
             1 for episode in grandchild_items if episode.view_count
-        )
-        min_view_count = min(
-            (episode.view_count for episode in grandchild_items if episode.view_count),
-            default=0,
         )
         on_watching = item.on_watching and any(
             episode.on_watching for episode in grandchild_items
         )
         is_finished = len(grandchild_items) == watched_episode_count
-        _total_units = entry.media().total_units
-        is_completed = _total_units is not None and watched_units >= _total_units
+        total_units = entry.media().total_units
+        is_completed = total_units is not None and watched_units >= total_units
 
-        # We've watched all required episodes at least once
         if is_completed:
-            # We're in the middle of re-watching
-            if on_watching and min_view_count >= 1:
-                return ListStatus.REPEATING
-            return ListStatus.COMPLETED
+            if not on_watching:
+                return ListStatus.COMPLETED
+            rewatching = (
+                any(ep.view_count and ep.on_watching for ep in grandchild_items)
+                if self._uses_episode_numbers
+                else bool(watched_episode_count)
+            )
+            return ListStatus.REPEATING if rewatching else ListStatus.COMPLETED
 
         # We're in the middle of the first watchthrough
         if on_watching:
             return ListStatus.CURRENT
 
         # We've stopped watching partway through or have no more available episodes
-        if watched_units:
+        if watched_units or (self._uses_episode_numbers and watched_episode_count):
             # Either the list or library has incomplete data; assume current
             if is_finished:  # and not is_completed
                 return ListStatus.CURRENT
@@ -491,7 +468,7 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
             return item.user_rating
         return None
 
-    @lru_cache(maxsize=1)  # De-duplicate call from status
+    @lru_cache(maxsize=1)
     async def _calculate_progress(
         self,
         *,
@@ -501,7 +478,7 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         entry: ListEntry,
         mappings: Sequence[AnibridgeDescriptorMapping] | None = None,
     ) -> int | None:
-        watched = self._calculate_watched_units(grandchild_items, mappings)
+        watched = self._calculate_watched_units(item, grandchild_items, mappings)
         total_units = entry.media().total_units
         if not total_units and not self._uses_episode_numbers:
             total_units = len(grandchild_items)
@@ -568,12 +545,13 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
 
     def _calculate_watched_units(
         self,
+        item: LibraryShow,
         episodes: Sequence[LibraryEpisode],
         mappings: Sequence[AnibridgeDescriptorMapping] | None,
     ) -> int:
         """Calculate the number of watched units, taking mapping ratios into account."""
         if self._uses_episode_numbers:
-            return self._calculate_index_watched_units(episodes, mappings)
+            return self._calculate_index_watched_units(item, episodes, mappings)
 
         watched_episodes = [episode for episode in episodes if episode.view_count]
         watched_count = len(watched_episodes)
@@ -638,96 +616,50 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
 
     def _calculate_index_watched_units(
         self,
+        item: LibraryShow,
         episodes: Sequence[LibraryEpisode],
         mappings: Sequence[AnibridgeDescriptorMapping] | None,
     ) -> int:
         """Return the highest watched episode in the target entry's numbering."""
-        watched = [episode for episode in episodes if episode.view_count]
-        if not watched:
+        watched_by_season: dict[int, list[int]] = defaultdict(list)
+        for episode in episodes:
+            indexes = watched_by_season[episode.season_index]
+            if episode.view_count:
+                indexes.append(episode.index)
+
+        if not any(watched_by_season.values()):
             return 0
-        if not mappings:
-            return len(watched)
 
-        entries_by_source: dict[
-            MappingDescriptor,
-            list[AnibridgeMapping],
-        ] = defaultdict(list)
-        for descriptor_mapping in mappings:
-            entries_by_source[descriptor_mapping.source].extend(
-                descriptor_mapping.mappings
-            )
-        fallback_entries = [
-            entry for entries in entries_by_source.values() for entry in entries
-        ]
-        if not fallback_entries:
-            return len(watched)
-
-        watched_by_season: dict[int, set[int]] = defaultdict(set)
-        for episode in watched:
-            watched_by_season[episode.season_index].add(episode.index)
-
-        indexes = [
-            self._target_index_for_episode(
-                episode, entries_by_source, fallback_entries, watched_by_season
-            )
-            for episode in watched
-        ]
-        mapped = [index for index in indexes if index is not None and index >= 0]
-        # An episode that no mapping range covers still counts as one unit.
-        unmapped = sum(1 for index in indexes if index is None)
-        return max(max(mapped, default=0), unmapped)
-
-    @staticmethod
-    def _target_index_for_episode(
-        episode: LibraryEpisode,
-        entries_by_source: Mapping[MappingDescriptor, Sequence[AnibridgeMapping]],
-        fallback_entries: Sequence[AnibridgeMapping],
-        watched_by_season: Mapping[int, Set[int]],
-    ) -> int | None:
-        """Return the target index, -1 if no unit is earned, or None when unmapped."""
-        source_entries = [
-            entry
-            for descriptor in dict.fromkeys(episode.mapping_descriptors())
-            for entry in entries_by_source.get(descriptor, ())
-        ]
-        mapping = min(
-            (
-                entry
-                for entry in (source_entries or fallback_entries)
-                if entry.source_range.contains(episode.index)
-            ),
-            key=lambda entry: entry.source_range.length or float("inf"),
-            default=None,
+        descriptors_by_season = (
+            {
+                payload.season.index: payload.descriptors
+                for payload in self._wanted_season_payloads(item)
+            }
+            if mappings
+            else {}
         )
-        if mapping is None:
-            return None
+        highest_index = unmapped_count = 0
+        for season_index, watched in watched_by_season.items():
+            if not watched:
+                continue
+            index_map = EpisodeIndexMap(
+                descriptors_by_season.get(season_index, ()), mappings or ()
+            )
+            if not index_map:
+                if watched_by_season.keys() == {1}:
+                    last_watched = max(watched)
+                    return last_watched if last_watched > 0 else len(watched)
+                if season_index != 0:
+                    unmapped_count += len(watched)
+                continue
 
-        offset = episode.index - mapping.source_range.start
-        ratio = 1 if mapping.target_ratio is None else mapping.target_ratio
-        if ratio == 0:
-            # Zero-ratio stub mappings never earn a target unit.
-            return -1
-        if ratio > 1:
-            group = offset // ratio
-            first = mapping.source_range.start + group * ratio
-            watched_indexes = watched_by_season[episode.season_index]
-            if any(
-                index not in watched_indexes for index in range(first, first + ratio)
-            ):
-                return -1
-            position = group
-        elif ratio < 0:
-            span = -ratio
-            position = offset * span + span - 1
-        else:
-            position = offset
-
-        for segment in mapping.target_ranges:
-            length = segment.length
-            if length is None or position < length:
-                return segment.start + position
-            position -= length
-        return None
+            for source_index in watched:
+                target_index = index_map.project(source_index)
+                if target_index is None:
+                    unmapped_count += 1
+                else:
+                    highest_index = max(highest_index, target_index)
+        return max(highest_index, unmapped_count)
 
     def _debug_log_title(
         self,

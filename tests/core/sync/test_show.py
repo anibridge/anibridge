@@ -1948,9 +1948,11 @@ def test_debug_log_helpers(show_client: ShowSyncClient) -> None:
     assert "123" in ids
 
 
-def _entry(total_units: int | None) -> FakeListEntry:
+def _entry(
+    total_units: int | None, provider: FakeListProvider | None = None
+) -> FakeListEntry:
     return FakeListEntry(
-        provider=FakeListProvider(),
+        provider=provider or FakeListProvider(),
         key="entry",
         title="Show",
         media_type=ListMediaType.TV,
@@ -1964,7 +1966,7 @@ async def _progress(
     season: FakeLibrarySeason,
     episodes: Sequence[FakeLibraryEpisode],
     entry: FakeListEntry,
-    mappings: Any,
+    mappings: Sequence[AnibridgeDescriptorMapping] | None,
 ) -> int | None:
     return await client._calculate_progress(
         item=cast(LibraryShowProtocol, show),
@@ -1975,314 +1977,290 @@ async def _progress(
     )
 
 
-def _simple_mapping(source: MappingSpec, target: MappingSpec):
-    return make_descriptor_mapping(
-        descriptor=("anilist", "1", None),
-        source_ranges=(source,),
-        target_ranges=((target,),),
-    )
-
-
 @pytest.mark.asyncio
-async def test_index_progress_uses_highest_watched_episode(
+@pytest.mark.parametrize(
+    ("source", "target", "episode_index", "total_units", "progress_mode", "expected"),
+    [
+        ("1-12", "1-12", 12, 12, ShowProgressMode.BY_NUMBER, 12),
+        ("1-12", "1-12", 12, 12, None, 1),
+        ("1-12", "13-24", 12, 20, ShowProgressMode.BY_NUMBER, 20),
+        ("1-", "1-12", 14, 12, ShowProgressMode.BY_NUMBER, 1),
+        ("1-12", "1-12", 0, 12, ShowProgressMode.BY_NUMBER, 1),
+        ("1-15", "1156-1170", 15, None, ShowProgressMode.BY_NUMBER, 1170),
+    ],
+)
+async def test_show_progress_with_mappings(
     show_client: ShowSyncClient,
+    source: str,
+    target: str,
+    episode_index: int,
+    total_units: int | None,
+    progress_mode: ShowProgressMode | None,
+    expected: int,
 ) -> None:
-    """Watching only the last episode should report the last index, not 1."""
-
-    show, season, episodes = build_show(view_counts=[0] * 11 + [1])
-    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
-    mappings = (_simple_mapping(MappingSpec(1, 12), MappingSpec(1, 12)),)
-
-    progress = await _progress(
-        show_client, show, season, episodes, _entry(12), mappings
+    """Apply the profile setting, target cap, and unmapped fallback to progress."""
+    show, season, episodes = build_show(
+        view_counts=[1],
+        season_kwargs={"mapping_descriptors": [("tvdb_show", "1", "s1")]},
+    )
+    episodes[0].index = episode_index
+    if progress_mode is not None:
+        show_client.show_progress_mode = progress_mode
+    mapping = AnibridgeDescriptorMapping.from_schema_map(
+        "tvdb_show:1:s1", "anilist:1", {source: target}
     )
 
-    assert progress == 12
-
-
-@pytest.mark.asyncio
-async def test_index_progress_is_opt_in(show_client: ShowSyncClient) -> None:
-    """Default mode keeps the sum-based result."""
-
-    show, season, episodes = build_show(view_counts=[0] * 11 + [1])
-    mappings = (_simple_mapping(MappingSpec(1, 12), MappingSpec(1, 12)),)
-
-    default_progress = await _progress(
-        show_client, show, season, episodes, _entry(12), mappings
-    )
-
-    assert default_progress == 1
-
-
-@pytest.mark.asyncio
-async def test_index_progress_applies_target_offset(
-    show_client: ShowSyncClient,
-) -> None:
-    """A split-cour target numbered from 13 should map episode 12 to 24."""
-
-    show, season, episodes = build_show(view_counts=[0] * 11 + [1])
-    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
-    mappings = (_simple_mapping(MappingSpec(1, 12), MappingSpec(13, 24)),)
-
-    progress = await _progress(
-        show_client, show, season, episodes, _entry(24), mappings
-    )
-
-    assert progress == 24
-
-
-@pytest.mark.asyncio
-async def test_index_progress_ignores_zero_ratio_stub(
-    show_client: ShowSyncClient,
-) -> None:
-    """A `|0` stub mapping never earns a unit."""
-
-    show, season, episodes = build_show(view_counts=[0, 0, 0, 0, 1, 0])
-    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
-    mappings = (
-        make_descriptor_mapping(
-            descriptor=("anilist", "1", None),
-            source_ranges=(MappingSpec(1, 18, ratio=0),),
-        ),
-    )
-
-    progress = await _progress(
-        show_client, show, season, episodes, _entry(18), mappings
-    )
-
-    assert progress == 0
-
-
-@pytest.mark.asyncio
-async def test_index_progress_waits_for_full_ratio_group(
-    show_client: ShowSyncClient,
-) -> None:
-    """A collapsed group is credited only once every source episode is watched."""
-
-    show, season, episodes = build_show(view_counts=[1, 0, 0, 0])
-    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
-    mappings = (
-        make_descriptor_mapping(
-            descriptor=("anilist", "1", None),
-            source_ranges=(MappingSpec(1, 24),),
-            target_ranges=((MappingSpec(1, 12, ratio=2),),),
-        ),
-    )
-    partial = await _progress(show_client, show, season, episodes, _entry(12), mappings)
-
-    episodes[1]._view_count = 1
-    complete = await _progress(
-        show_client, show, season, episodes, _entry(12), mappings
-    )
-
-    assert partial == 0
-    assert complete == 1
-
-
-@pytest.mark.asyncio
-async def test_index_progress_supports_open_ended_target(
-    show_client: ShowSyncClient,
-) -> None:
-    """An open-ended target range keeps counting upward."""
-
-    show, season, episodes = build_show(view_counts=[1, 1, 1])
-    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
-    mappings = (_simple_mapping(MappingSpec(1, None), MappingSpec(1001, None)),)
-
-    progress = await _progress(
-        show_client, show, season, episodes, _entry(2000), mappings
-    )
-
-    assert progress == 1003
-
-
-@pytest.mark.asyncio
-async def test_index_progress_falls_back_to_count_past_target_range(
-    show_client: ShowSyncClient,
-) -> None:
-    """An episode beyond every target range falls back to the old count floor."""
-
-    show, season, episodes = build_show(view_counts=[0] * 13 + [1])
-    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
-    mappings = (_simple_mapping(MappingSpec(1, None), MappingSpec(1, 12)),)
-
-    progress = await _progress(
-        show_client, show, season, episodes, _entry(12), mappings
-    )
-
-    assert progress == 1
-
-
-@pytest.mark.asyncio
-async def test_index_progress_walks_multiple_target_segments(
-    show_client: ShowSyncClient,
-) -> None:
-    """Non-contiguous target segments are walked in order."""
-
-    show, season, episodes = build_show(view_counts=[0, 0, 1])
-    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
-    mappings = (
-        make_descriptor_mapping(
-            descriptor=("anilist", "1", None),
-            source_ranges=(MappingSpec(1, 3),),
-            target_ranges=((MappingSpec(1, 2), MappingSpec(5, 9)),),
-        ),
-    )
-
-    progress = await _progress(show_client, show, season, episodes, _entry(7), mappings)
-
-    assert progress == 5
-
-
-@pytest.mark.asyncio
-async def test_index_progress_expands_negative_ratio(
-    show_client: ShowSyncClient,
-) -> None:
-    """One source episode covering several target units reports the last unit."""
-
-    show, season, episodes = build_show(view_counts=[1, 0])
-    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
-    mappings = (
-        make_descriptor_mapping(
-            descriptor=("anilist", "1", None),
-            source_ranges=(MappingSpec(1, 2, ratio=2),),
-            target_ranges=((MappingSpec(1, 4),),),
-        ),
-    )
-    first = await _progress(show_client, show, season, episodes, _entry(4), mappings)
-
-    episodes[1]._view_count = 1
-    both = await _progress(show_client, show, season, episodes, _entry(4), mappings)
-
-    assert first == 2
-    assert both == 4
-
-
-@pytest.mark.asyncio
-async def test_index_progress_episode_index_zero_falls_back(
-    show_client: ShowSyncClient,
-) -> None:
-    """An index outside every source range keeps the documented count floor."""
-
-    show, season, episodes = build_show(view_counts=[1, 0])
-    episodes[0].index = 0
-    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
-    mappings = (_simple_mapping(MappingSpec(1, 12), MappingSpec(1, 12)),)
-
-    progress = await _progress(
-        show_client, show, season, episodes, _entry(12), mappings
-    )
-
-    assert progress == 1
-
-
-@pytest.mark.asyncio
-async def test_index_progress_without_mappings_returns_count(
-    show_client: ShowSyncClient,
-) -> None:
-    """No mappings means the old count is the only sensible answer."""
-
-    show, season, episodes = build_show(view_counts=[1, 1, 0])
-    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
-
-    progress = await _progress(show_client, show, season, episodes, _entry(12), ())
-
-    assert progress == 2
-
-
-@pytest.mark.asyncio
-async def test_index_progress_is_not_clamped_without_total_units(
-    show_client: ShowSyncClient,
-) -> None:
-    """An unknown entry length must not clamp an absolute index to the slice."""
-
-    show, season, episodes = build_show(view_counts=[0] * 14 + [1])
-    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
-    mappings = (_simple_mapping(MappingSpec(1, 15), MappingSpec(1156, 1170)),)
-
-    progress = await _progress(
-        show_client, show, season, episodes, _entry(None), mappings
-    )
-
-    assert progress == 1170
-
-
-@pytest.mark.asyncio
-async def test_index_progress_separates_episode_indexes_by_season(
-    show_client: ShowSyncClient,
-) -> None:
-    """Two seasons sharing episode indexes must not satisfy each other's groups."""
-
-    show = FakeLibraryShow(key="show-1", title="Show")
-    s1 = FakeLibrarySeason(key="season-1", title="S1", index=1, show=show)
-    s2 = FakeLibrarySeason(key="season-2", title="S2", index=2, show=show)
-    s1_eps = [
-        FakeLibraryEpisode(
-            key=f"s1e{i}",
-            title=f"S1E{i}",
-            index=i,
-            season_index=1,
-            show=show,
-            season=s1,
-            view_count=0,
+    assert (
+        await _progress(
+            show_client, show, season, episodes, _entry(total_units), (mapping,)
         )
-        for i in (1, 2)
-    ]
-    s2_eps = [
-        FakeLibraryEpisode(
-            key=f"s2e{i}",
-            title=f"S2E{i}",
-            index=i,
-            season_index=2,
-            show=show,
-            season=s2,
-            view_count=1,
-        )
-        for i in (1, 2)
-    ]
-    show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
-    mappings = (
-        make_descriptor_mapping(
-            descriptor=("anilist", "1", None),
-            source_ranges=(MappingSpec(1, 4),),
-            target_ranges=((MappingSpec(1, 2, ratio=2),),),
-        ),
+        == expected
     )
 
-    from collections import defaultdict
 
-    entries_by_source: defaultdict = defaultdict(list)
-    for descriptor_mapping in mappings:
-        entries_by_source[descriptor_mapping.source].extend(descriptor_mapping.mappings)
-    fallback = [entry for entries in entries_by_source.values() for entry in entries]
-
-    index = ShowSyncClient._target_index_for_episode(
-        s1_eps[0],
-        entries_by_source,
-        fallback,
-        {1: set(), 2: {episode.index for episode in s2_eps}},
-    )
-
-    assert index == -1
+def _configure_index_target(
+    client: ShowSyncClient, total_units: int, *, status: ListStatus | None = None
+) -> FakeListEntry:
+    provider = cast(FakeListProvider, client.list_provider)
+    entry = _entry(total_units, provider)
+    entry.status = status
+    provider.entries[entry.key] = entry
+    provider.resolved_targets = {("anilist", "1", None): [entry.key]}
+    client.show_progress_mode = ShowProgressMode.BY_NUMBER
+    return entry
 
 
 @pytest.mark.asyncio
-async def test_index_progress_marks_completed_on_last_episode(
+@pytest.mark.parametrize("search", [False, True], ids=["direct", "search"])
+async def test_index_progress_single_season_without_mappings(
+    show_client: ShowSyncClient, sync_db: AnibridgeDb, search: bool
+) -> None:
+    """A single-season direct or search match can use the library indexes."""
+    show, _, episodes = build_show(
+        view_counts=[1],
+        show_kwargs={} if search else {"mapping_descriptors": [("anilist", "1", None)]},
+    )
+    episodes[0].index = 12
+    entry = _configure_index_target(show_client, 12)
+    provider = cast(FakeListProvider, show_client.list_provider)
+    if search:
+        provider.search_results = [entry]
+
+    await show_client.process_media(cast(LibraryShowProtocol, show))
+
+    [(key, updated)] = provider.updated_entries
+    assert key == entry.key
+    assert updated.progress == 12
+    assert updated.status is ListStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_index_progress_multiple_seasons_without_mappings_returns_count(
     show_client: ShowSyncClient,
 ) -> None:
-    """Reaching the final index yields COMPLETED through the shared calculation."""
-
-    show, season, episodes = build_show(view_counts=[0] * 11 + [1])
-    entry = _entry(12)
+    """Season-local indexes cannot be combined safely without mappings."""
+    show, seasons, episodes = build_multi_season_show()
     show_client.show_progress_mode = ShowProgressMode.BY_NUMBER
-    mappings = (_simple_mapping(MappingSpec(1, 12), MappingSpec(1, 12)),)
 
-    status = await show_client._calculate_status(
-        item=cast(LibraryShowProtocol, show),
-        child_item=cast(LibrarySeasonProtocol, season),
-        grandchild_items=cast(Sequence[LibraryEpisodeProtocol], tuple(episodes)),
-        entry=cast(ListEntryProtocol, entry),
-        mappings=mappings,
+    assert await _progress(show_client, show, seasons[0], episodes, _entry(12), ()) == 4
+
+
+@pytest.mark.asyncio
+async def test_index_progress_keeps_mappings_in_their_resolved_season(
+    show_client: ShowSyncClient, sync_db: AnibridgeDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An episode from a directly matched season must not borrow another's offset."""
+    show, _, episodes = build_multi_season_show()
+    destination = ("anilist", "1", None)
+    show._mapping_descriptors = (destination,)
+    episodes[1].index = 6
+    episodes[0]._view_count = episodes[3]._view_count = 0
+    _configure_index_target(show_client, 18)
+    monkeypatch.setattr(
+        show_client.animap_client,
+        "resolve_edges_grouped",
+        lambda *args, **kwargs: {
+            destination: {("tmdb", "2", None): [("1-6", "13-18")]}
+        },
     )
 
-    assert status is ListStatus.COMPLETED
+    await show_client.process_media(cast(LibraryShowProtocol, show))
+
+    provider = cast(FakeListProvider, show_client.list_provider)
+    [(_, updated)] = provider.updated_entries
+    assert updated.progress == 13
+    assert updated.status is not ListStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_index_progress_uses_covering_show_level_mapping(
+    show_client: ShowSyncClient, sync_db: AnibridgeDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scoped mapping outside the watched index must not hide a show-level one."""
+    scoped = ("tvdb_show", "1", "s1")
+    unscoped = ("tvdb_show", "1", None)
+    show, _, episodes = build_show(
+        view_counts=[1],
+        show_kwargs={"mapping_descriptors": [unscoped]},
+        season_kwargs={"mapping_descriptors": [scoped]},
+    )
+    episodes[0].index = 12
+    _configure_index_target(show_client, 12)
+    monkeypatch.setattr(
+        show_client.animap_client,
+        "resolve_edges_grouped",
+        lambda *args, **kwargs: {
+            ("anilist", "1", None): {
+                scoped: [("1-3", "1-3")],
+                unscoped: [("4-12", "4-12")],
+            }
+        },
+    )
+
+    await show_client.process_media(cast(LibraryShowProtocol, show))
+
+    provider = cast(FakeListProvider, show_client.list_provider)
+    [(_, updated)] = provider.updated_entries
+    assert updated.progress == 12
+    assert updated.status is ListStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("indexes", "expected"), [((1,), 0), ((2, 4), 2)])
+async def test_index_progress_collapsed_watch_activity_does_not_delete_entry(
+    show_client: ShowSyncClient,
+    sync_db: AnibridgeDb,
+    monkeypatch: pytest.MonkeyPatch,
+    indexes: tuple[int, ...],
+    expected: int,
+) -> None:
+    """An incomplete group or absent earlier files must not clear a watched entry."""
+    scoped = ("tvdb_show", "1", "s1")
+    show, _, episodes = build_show(
+        view_counts=[1] * len(indexes),
+        season_kwargs={"mapping_descriptors": [scoped]},
+    )
+    for episode, index in zip(episodes, indexes, strict=True):
+        episode.index = index
+    _configure_index_target(show_client, 12, status=ListStatus.CURRENT).progress = 1
+    show_client.destructive_sync = True
+    monkeypatch.setattr(
+        show_client.animap_client,
+        "resolve_edges_grouped",
+        lambda *args, **kwargs: {
+            ("anilist", "1", None): {scoped: [("1-24", "1-12|2")]}
+        },
+    )
+
+    await show_client.process_media(cast(LibraryShowProtocol, show))
+
+    provider = cast(FakeListProvider, show_client.list_provider)
+    assert not provider.deleted_keys
+    [(_, updated)] = provider.updated_entries
+    assert updated.progress == expected
+    assert updated.status is ListStatus.CURRENT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("season_index", "target_range", "expected"),
+    [(0, None, None), (0, "2", 2), (2, None, 1)],
+)
+async def test_index_progress_preserves_explicit_special_mappings(
+    show_client: ShowSyncClient,
+    sync_db: AnibridgeDb,
+    monkeypatch: pytest.MonkeyPatch,
+    season_index: int,
+    target_range: str | None,
+    expected: int | None,
+) -> None:
+    """A direct show ID alone does not verify later-season or special numbering."""
+    destination = ("anilist", "1", None)
+    scoped = ("tvdb_show", "1", f"s{season_index}")
+    show, season, episodes = build_show(
+        view_counts=[1],
+        show_kwargs={"mapping_descriptors": [destination]},
+        season_kwargs={"mapping_descriptors": [scoped]},
+    )
+    season.index = episodes[0].season_index = season_index
+    episodes[0].index = 12
+    entry = _configure_index_target(show_client, 12, status=ListStatus.CURRENT)
+    show_client.destructive_sync = True
+    if target_range is not None:
+        monkeypatch.setattr(
+            show_client.animap_client,
+            "resolve_edges_grouped",
+            lambda *args, **kwargs: {destination: {scoped: [("12", target_range)]}},
+        )
+
+    await show_client.process_media(cast(LibraryShowProtocol, show))
+
+    provider = cast(FakeListProvider, show_client.list_provider)
+    assert not provider.deleted_keys
+    assert entry.progress == expected
+    assert entry.status is ListStatus.CURRENT
+    assert bool(provider.updated_entries) == (expected is not None)
+
+
+@pytest.mark.asyncio
+async def test_index_progress_honors_provider_order_and_narrower_local_exclusion(
+    show_client: ShowSyncClient, sync_db: AnibridgeDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Range specificity should apply within a descriptor, not across providers."""
+    tvdb = ("tvdb_show", "80644", "s2")
+    tmdb = ("tmdb_show", "24835", "s2")
+    show, season, episodes = build_show(
+        view_counts=[1, 1], season_kwargs={"mapping_descriptors": [tvdb, tmdb]}
+    )
+    season.index = 2
+    for episode in episodes:
+        episode.season_index = 2
+    destination = ("anilist", "1", None)
+    _configure_index_target(show_client, 24)
+    monkeypatch.setattr(
+        show_client.animap_client,
+        "resolve_edges_grouped",
+        lambda *args, **kwargs: {
+            destination: {
+                tvdb: [("1-24", "1-24"), ("2", "2|0")],
+                tmdb: [("1-22", "3-24")],
+            },
+        },
+    )
+
+    await show_client.process_media(cast(LibraryShowProtocol, show))
+
+    provider = cast(FakeListProvider, show_client.list_provider)
+    [(_, updated)] = provider.updated_entries
+    assert updated.progress == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("active_views", "status"), [(0, ListStatus.COMPLETED), (1, ListStatus.REPEATING)]
+)
+async def test_index_progress_requires_watch_evidence_to_infer_rewatch(
+    show_client: ShowSyncClient,
+    sync_db: AnibridgeDb,
+    active_views: int,
+    status: ListStatus,
+) -> None:
+    """The final index can imply completion, but not a previous play of Next Up."""
+    show, _, episodes = build_show(
+        view_counts=[active_views, 1],
+        show_kwargs={
+            "on_watching": True,
+            "mapping_descriptors": [("anilist", "1", None)],
+        },
+    )
+    episodes[0].index = 8
+    episodes[0]._on_watching = True
+    episodes[1].index = 12
+    _configure_index_target(show_client, 12)
+
+    await show_client.process_media(cast(LibraryShowProtocol, show))
+
+    provider = cast(FakeListProvider, show_client.list_provider)
+    [(_, updated)] = provider.updated_entries
+    assert updated.progress == 12
+    assert updated.status is status

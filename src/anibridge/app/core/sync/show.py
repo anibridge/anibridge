@@ -124,28 +124,45 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
     ) -> Sequence[tuple[LibrarySeason, Sequence[LibraryEpisode], SyncTarget]]:
         """Resolve explicit search fallback targets for a show."""
         groups: dict[str, _SeasonGroup] = {}
+        resolved_by_season = (
+            await self._resolve_season_targets(item)
+            if self._uses_episode_numbers
+            else {}
+        )
         for payload in self._wanted_season_payloads(item):
             season = payload.season
             entry = await self.search_media(item, season)
             if entry is None:
                 continue
 
-            self._cache.cache_entry(entry)
             media_key = entry.media().key
+            resolved = resolved_by_season.get(season.index)
+            target = resolved.targets.get(media_key) if resolved is not None else None
+            filtered = (
+                self._episodes_for_target(item, payload, target)
+                if target is not None
+                else list(payload.episodes)
+            )
+            if not filtered:
+                continue
+
+            self._cache.cache_entry(entry)
             if (group := groups.get(media_key)) is None:
-                groups[media_key] = _SeasonGroup(
+                group = groups[media_key] = _SeasonGroup(
                     child_item=season,
                     first_index=season.index,
-                    episodes=list(payload.episodes),
+                    episodes=[],
                     entry=entry,
                     media_key=media_key,
                     mappings={},
                 )
-                continue
 
             if season.index < group.first_index:
                 group.child_item, group.first_index = season, season.index
-            group.episodes.extend(payload.episodes)
+            group.episodes.extend(filtered)
+            if target is not None:
+                for mapping in target.mappings:
+                    group.mappings.setdefault(self._mapping_signature(mapping), mapping)
 
         return self._grouped_targets(groups)
 

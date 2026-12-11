@@ -2203,6 +2203,65 @@ async def test_index_progress_preserves_explicit_special_mappings(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("direct", [False, True], ids=["search", "direct"])
+async def test_index_progress_excluded_range_cannot_be_reintroduced_by_fallback(
+    show_client: ShowSyncClient,
+    sync_db: AnibridgeDb,
+    monkeypatch: pytest.MonkeyPatch,
+    direct: bool,
+) -> None:
+    """An explicit exclusion is not a missing mapping, even with search enabled."""
+    destination = ("anilist", "1", None)
+    scoped = ("tvdb_show", "1", "s1")
+    show, _, episodes = build_show(
+        view_counts=[1],
+        show_kwargs={"mapping_descriptors": [destination]} if direct else {},
+        season_kwargs={"mapping_descriptors": [scoped]},
+    )
+    episodes[0].index = 12
+    entry = _configure_index_target(show_client, 12, status=ListStatus.CURRENT)
+    show_client.destructive_sync = True
+    provider = cast(FakeListProvider, show_client.list_provider)
+    provider.search_results = [entry]
+    monkeypatch.setattr(
+        show_client.animap_client,
+        "resolve_edges_grouped",
+        lambda *args, **kwargs: {destination: {scoped: [("1-12", "1-12|0")]}},
+    )
+
+    await show_client.process_media(cast(LibraryShowProtocol, show))
+
+    assert not provider.updated_entries
+    assert not provider.deleted_keys
+
+
+@pytest.mark.asyncio
+async def test_index_search_retains_explicit_mapping_when_entry_lookup_misses(
+    show_client: ShowSyncClient, sync_db: AnibridgeDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mapped search result may have fewer episodes than the source index."""
+    scoped = ("tvdb_show", "1", "s1")
+    show, _, episodes = build_show(
+        view_counts=[1], season_kwargs={"mapping_descriptors": [scoped]}
+    )
+    episodes[0].index = 15
+    entry = _configure_index_target(show_client, 12)
+    provider = cast(FakeListProvider, show_client.list_provider)
+    provider.entries.clear()
+    provider.search_results = [entry]
+    monkeypatch.setattr(
+        show_client.animap_client,
+        "resolve_edges_grouped",
+        lambda *args, **kwargs: {("anilist", "1", None): {scoped: [("13-24", "1-12")]}},
+    )
+
+    await show_client.process_media(cast(LibraryShowProtocol, show))
+
+    [(_, updated)] = provider.updated_entries
+    assert updated.progress == 3
+
+
+@pytest.mark.asyncio
 async def test_index_progress_honors_provider_order_and_narrower_local_exclusion(
     show_client: ShowSyncClient, sync_db: AnibridgeDb, monkeypatch: pytest.MonkeyPatch
 ) -> None:

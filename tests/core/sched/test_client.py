@@ -1198,7 +1198,7 @@ async def test_retry_failed_profiles_loop_keeps_retrying_failed_profile(
 
     calls: list[str] = []
 
-    async def _still_failing(profile_name: str) -> None:
+    async def _still_failing(profile_name: str, **_kwargs: Any) -> None:
         calls.append(profile_name)
         if len(calls) == 3:
             scheduler.stop_event.set()
@@ -1226,7 +1226,7 @@ async def test_retry_failed_profiles_loop_backoff_caps(
     scheduler._running = True
     scheduler.failed_profile_errors["broken"] = "down"
 
-    async def _always_failing(_profile_name: str) -> None:
+    async def _always_failing(_profile_name: str, **_kwargs: Any) -> None:
         raise SchedulerUnavailableError("still down")
 
     monkeypatch.setattr(scheduler, "reinitialize_profile", _always_failing)
@@ -1271,7 +1271,7 @@ async def test_retry_failed_profiles_loop_skips_healthy_profiles(
 
     calls: list[str] = []
 
-    async def _recover(profile_name: str) -> None:
+    async def _recover(profile_name: str, **_kwargs: Any) -> None:
         calls.append(profile_name)
         scheduler.failed_profile_errors.pop(profile_name, None)
 
@@ -1297,7 +1297,7 @@ async def test_retry_failed_profiles_loop_drops_removed_profile(
     scheduler._running = True
     scheduler.failed_profile_errors["gone"] = "down"
 
-    async def _missing(profile_name: str) -> None:
+    async def _missing(profile_name: str, **_kwargs: Any) -> None:
         raise ProfileNotFoundError(f"Profile '{profile_name}' not found")
 
     monkeypatch.setattr(scheduler, "reinitialize_profile", _missing)
@@ -1353,3 +1353,127 @@ async def test_scheduler_stop_cancels_profile_retry_task(
 
     assert retry_task.done()
     assert scheduler._profile_retry_task is None
+
+
+@pytest.mark.asyncio
+async def test_reinitialize_profile_initializes_bridge_outside_maintenance_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Bridge initialization must not hold the maintenance lock."""
+    profiles = {"broken": FakeProfileConfig(scan_modes=[])}
+    config = FakeConfig(profiles=profiles, data_path=tmp_path)
+
+    init_started = asyncio.Event()
+    release_init = asyncio.Event()
+
+    class SlowBridge(FakeBridgeClient):
+        async def initialize(self) -> None:
+            init_started.set()
+            await release_init.wait()
+            self.initialized = True
+
+    class StubScheduler:
+        def __init__(self, *_, **__):
+            self.started = False
+
+        async def start(self) -> None:
+            self.started = True
+
+        async def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr(sched_module, "AnimapClient", FakeAnimapClient)
+    monkeypatch.setattr(
+        sched_module,
+        "BridgeClient",
+        lambda profile_name, *_args, **_kwargs: SlowBridge(profile_name),
+    )
+    monkeypatch.setattr(sched_module, "ProfileScheduler", StubScheduler)
+
+    scheduler = SchedulerClient(cast("sched_module.AnibridgeConfig", config))
+    scheduler._running = True
+    scheduler.failed_profile_errors["broken"] = "down"
+
+    task = asyncio.create_task(
+        scheduler.reinitialize_profile("broken", only_if_failed=True)
+    )
+    await asyncio.wait_for(init_started.wait(), 1)
+
+    assert scheduler._sync_coordinator.get_metrics()["maintenance_active"] is False
+    await asyncio.wait_for(
+        scheduler._sync_coordinator.acquire_profile_slot("healthy"), 1
+    )
+    scheduler._sync_coordinator.release_profile_slot("healthy")
+
+    release_init.set()
+    await asyncio.wait_for(task, 1)
+
+    assert "broken" in scheduler.bridge_clients
+    assert scheduler.failed_profile_errors == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_init_fails", [False, True])
+async def test_retry_discards_profile_recovered_by_another_caller(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stale_init_fails: bool
+) -> None:
+    """An automatic retry must not tear down a profile another caller recovered."""
+    profiles = {"broken": FakeProfileConfig(scan_modes=[])}
+    config = FakeConfig(profiles=profiles, data_path=tmp_path)
+
+    init_started = asyncio.Event()
+    release_init = asyncio.Event()
+    created: list[FakeBridgeClient] = []
+
+    class BlockingBridge(FakeBridgeClient):
+        async def initialize(self) -> None:
+            init_started.set()
+            await release_init.wait()
+            if stale_init_fails:
+                raise RuntimeError("stale retry failed")
+            self.initialized = True
+
+    def _make_bridge(profile_name: str, *_args, **_kwargs) -> FakeBridgeClient:
+        bridge = (
+            BlockingBridge(profile_name)
+            if not created
+            else FakeBridgeClient(profile_name)
+        )
+        created.append(bridge)
+        return bridge
+
+    class StubScheduler:
+        def __init__(self, *_, **__):
+            self.started = False
+
+        async def start(self) -> None:
+            self.started = True
+
+        async def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr(sched_module, "AnimapClient", FakeAnimapClient)
+    monkeypatch.setattr(sched_module, "BridgeClient", _make_bridge)
+    monkeypatch.setattr(sched_module, "ProfileScheduler", StubScheduler)
+
+    scheduler = SchedulerClient(cast("sched_module.AnibridgeConfig", config))
+    scheduler._running = True
+    scheduler.failed_profile_errors["broken"] = "down"
+
+    retry_task = asyncio.create_task(
+        scheduler.reinitialize_profile("broken", only_if_failed=True)
+    )
+    await asyncio.wait_for(init_started.wait(), 1)
+
+    await scheduler.reinitialize_profile("broken")
+    recovered_bridge = scheduler.bridge_clients["broken"]
+    assert recovered_bridge is created[1]
+    assert scheduler.failed_profile_errors == {}
+
+    release_init.set()
+    await asyncio.wait_for(retry_task, 1)
+
+    assert scheduler.bridge_clients["broken"] is recovered_bridge
+    assert created[1].closed is False
+    assert created[0].closed is True
+    assert scheduler.failed_profile_errors == {}

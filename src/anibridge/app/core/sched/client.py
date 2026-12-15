@@ -576,13 +576,9 @@ class SchedulerClient:
                 break
 
             for profile_name in list(self.failed_profile_errors):
-                # A config reload may have recovered or removed it already
-                if profile_name not in self.failed_profile_errors:
-                    continue
-
                 log.debug("[%s] Retrying profile initialization", profile_name)
                 try:
-                    await self.reinitialize_profile(profile_name)
+                    await self.reinitialize_profile(profile_name, only_if_failed=True)
                 except ProfileNotFoundError:
                     self.failed_profile_errors.pop(profile_name, None)
                 except Exception as exc:
@@ -599,13 +595,57 @@ class SchedulerClient:
 
         log.info("Failed profile retry scheduler stopped")
 
-    async def reinitialize_profile(self, profile_name: str) -> None:
-        """Rebuild and restart a single profile bridge and scheduler."""
+    async def reinitialize_profile(
+        self, profile_name: str, *, only_if_failed: bool = False
+    ) -> None:
+        """Rebuild and restart a single profile bridge and scheduler.
+
+        The replacement bridge initializes outside the maintenance lock. The lock
+        is only held while the recovered bridge and scheduler are installed. When
+        only_if_failed is set, the call stops if another caller recovered the
+        profile first.
+        """
         if profile_name not in self.global_config.profiles:
             raise ProfileNotFoundError(f"Profile '{profile_name}' not found")
 
-        async def _reinitialize() -> None:
-            log.info("[%s] Reinitializing profile", profile_name)
+        def superseded() -> bool:
+            return only_if_failed and profile_name not in self.failed_profile_errors
+
+        if superseded():
+            return
+
+        profile_config = self.global_config.get_profile(profile_name)
+        log.info("[%s] Reinitializing profile", profile_name)
+        try:
+            bridge_client = await self._initialize_bridge_client(
+                profile_name, profile_config
+            )
+        except Exception as exc:
+            if superseded():
+                log.debug(
+                    "[%s] Profile recovered during retry; discarding retry",
+                    profile_name,
+                )
+                return
+            detail = str(exc).strip() or "Failed to initialize profile"
+            self.failed_profile_errors[profile_name] = detail
+            raise SchedulerUnavailableError(
+                f"Failed to reinitialize profile '{profile_name}': {detail}"
+            ) from exc
+
+        async def _install() -> None:
+            if profile_name not in self.global_config.profiles:
+                await bridge_client.close()
+                raise ProfileNotFoundError(f"Profile '{profile_name}' not found")
+            # Another caller (manual retry or config reload) can recover the
+            # profile while the bridge initializes or waits for the lock.
+            if superseded():
+                log.debug(
+                    "[%s] Profile recovered by another caller; discarding retry",
+                    profile_name,
+                )
+                await bridge_client.close()
+                return
 
             existing_scheduler = self.profile_schedulers.pop(profile_name, None)
             if existing_scheduler is not None:
@@ -614,18 +654,6 @@ class SchedulerClient:
             existing_bridge = self.bridge_clients.pop(profile_name, None)
             if existing_bridge is not None:
                 await existing_bridge.close()
-
-            profile_config = self.global_config.get_profile(profile_name)
-            try:
-                bridge_client = await self._initialize_bridge_client(
-                    profile_name, profile_config
-                )
-            except Exception as exc:
-                detail = str(exc).strip() or "Failed to initialize profile"
-                self.failed_profile_errors[profile_name] = detail
-                raise SchedulerUnavailableError(
-                    f"Failed to reinitialize profile '{profile_name}': {detail}"
-                ) from exc
 
             self.bridge_clients[profile_name] = bridge_client
             self.failed_profile_errors.pop(profile_name, None)
@@ -637,7 +665,7 @@ class SchedulerClient:
             log.success("[%s] Profile reinitialized successfully", profile_name)
 
         await self._sync_coordinator.run_maintenance(
-            _reinitialize, timeout_=_MAINTENANCE_TIMEOUT
+            _install, timeout_=_MAINTENANCE_TIMEOUT
         )
 
     async def remove_profile(self, profile_name: str) -> None:

@@ -270,6 +270,63 @@ async def test_process_media_syncs_show_and_writes_history(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("missing_entry", [False, True], ids=["unmapped", "no-entry"])
+async def test_process_media_resolves_unmatched_season(
+    show_client: ShowSyncClient, sync_db: AnibridgeDb, missing_entry: bool
+) -> None:
+    """An unmatched season should not keep a partially mapped show pending."""
+    show, _, episodes = build_multi_season_show()
+    provider = cast(FakeListProvider, show_client.list_provider)
+    provider.resolved_targets[("tmdb", "1", None)] = ["400"]
+    if missing_entry:
+        provider.resolved_targets[("tmdb", "2", None)] = ["401"]
+    provider.entries["400"] = FakeListEntry(
+        provider=provider, key="400", title=show.title, media_type=ListMediaType.TV
+    )
+
+    await show_client.process_media(cast(LibraryShowProtocol, show))
+
+    stats = show_client.sync_stats
+    assert stats.synced == 1
+    assert stats.not_found == 0
+    unmatched = stats.get_grandchild_items_by_outcome(SyncOutcome.NOT_FOUND)
+    assert {item.key for item in unmatched} == {
+        ep.key for ep in episodes if ep.season_index == 2
+    }
+    assert stats.coverage == 0.5
+    assert stats.is_complete
+    with sync_db as ctx:
+        assert ctx.session.query(SyncHistory).one().outcome == SyncOutcome.SYNCED
+
+
+@pytest.mark.asyncio
+async def test_process_media_preserves_failed_season_update(
+    show_client: ShowSyncClient, sync_db: AnibridgeDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resolving an unmatched season must not hide a failed update."""
+    show, _, episodes = build_multi_season_show()
+    provider = cast(FakeListProvider, show_client.list_provider)
+    provider.resolved_targets[("tmdb", "1", None)] = ["400"]
+    provider.entries["400"] = FakeListEntry(
+        provider=provider, key="400", title=show.title, media_type=ListMediaType.TV
+    )
+
+    async def update_entry(_key: str, _entry: FakeListEntry) -> None:
+        raise TimeoutError("provider unavailable")
+
+    monkeypatch.setattr(provider, "update_entry", update_entry)
+    await show_client.process_media(cast(LibraryShowProtocol, show))
+
+    stats = show_client.sync_stats
+    failed = stats.get_grandchild_items_by_outcome(SyncOutcome.FAILED)
+    assert {item.key for item in failed} == {
+        ep.key for ep in episodes if ep.season_index == 1
+    }
+    assert stats.count_grandchild_items_by_outcome(SyncOutcome.NOT_FOUND) == 2
+    assert not stats.is_complete
+
+
+@pytest.mark.asyncio
 async def test_process_media_untracks_filtered_mapping_range_items(
     show_client: ShowSyncClient,
     monkeypatch: pytest.MonkeyPatch,

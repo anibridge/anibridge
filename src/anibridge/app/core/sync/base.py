@@ -212,7 +212,6 @@ class BaseSyncClient[
         self.sync_stats.track_item(item_identifier, SyncOutcome.PENDING)
 
         targets = await self.resolve_targets(item)
-        found_match = bool(targets)
         for child_item, grandchild_items, target in targets:
             grandchildren = (
                 grandchild_items
@@ -257,7 +256,9 @@ class BaseSyncClient[
                 self.sync_stats.track_items(grandchild_ids, SyncOutcome.FAILED)
                 self.sync_stats.track_item(item_identifier, SyncOutcome.FAILED)
 
-        if not found_match:
+        if targets:
+            self.sync_stats.mark_unmatched_episodes(trackable)
+        else:
             remaining_trackable = self.sync_stats.filter_tracked_items(trackable)
             if not remaining_trackable:
                 log.debug(

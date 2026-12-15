@@ -126,6 +126,15 @@ class SyncStats(msgspec.Struct):
         """Return the subset of items that are still tracked."""
         return [item_id for item_id in item_ids if item_id in self._item_outcomes]
 
+    def mark_unmatched_episodes(self, item_ids: Sequence[ItemIdentifier]) -> None:
+        """Mark episodes still pending after processing a show's targets as missing."""
+        for item_id in item_ids:
+            if (
+                item_id.media_kind == MediaKind.EPISODE
+                and self._item_outcomes.get(item_id) is SyncOutcome.PENDING
+            ):
+                self.track_item(item_id, SyncOutcome.NOT_FOUND)
+
     def register_pending_items(self, item_ids: Sequence[ItemIdentifier]) -> None:
         """Register items as pending processing.
 

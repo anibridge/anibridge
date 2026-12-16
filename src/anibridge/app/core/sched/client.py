@@ -25,6 +25,8 @@ __all__ = ["SchedulerClient"]
 log = get_logger(__name__)
 
 _MAINTENANCE_TIMEOUT: float = 3600
+_PROFILE_RETRY_BASE_DELAY = 30.0
+_PROFILE_RETRY_MAX_DELAY = 300.0
 MaintenanceResultT = TypeVar("MaintenanceResultT")
 
 
@@ -52,6 +54,7 @@ class SchedulerClient:
         self.stop_event = asyncio.Event()
         self._running = False
         self._daily_sync_task: asyncio.Task | None = None
+        self._profile_retry_task: asyncio.Task[None] | None = None
 
     def request_shutdown(self) -> None:
         """Request application shutdown from external callers."""
@@ -125,12 +128,9 @@ class SchedulerClient:
                 shared_animap_client=self.shared_animap_client,
             )
             await bridge_client.initialize()
-        except Exception:
-            log.error("[%s] Bridge client setup failed", profile_name)
-            log.exception(
-                "[%s] Bridge setup error details",
-                profile_name,
-            )
+        except (Exception, asyncio.CancelledError) as exc:
+            if not isinstance(exc, asyncio.CancelledError):
+                log.exception("[%s] Bridge client setup failed", profile_name)
             if bridge_client is not None:
                 with contextlib.suppress(Exception):
                     await bridge_client.close()
@@ -201,6 +201,11 @@ class SchedulerClient:
         for profile_name, bridge_client in self.bridge_clients.items():
             await self._start_profile_scheduler(profile_name, bridge_client)
 
+        if self.failed_profile_errors:
+            self._profile_retry_task = asyncio.create_task(
+                self._retry_failed_profiles()
+            )
+
         if self.profile_schedulers and all(
             not self.global_config.get_profile(name).scan_modes
             for name in self.profile_schedulers
@@ -229,10 +234,12 @@ class SchedulerClient:
 
         self.stop_event.set()
 
-        if self._daily_sync_task and not self._daily_sync_task.done():
-            self._daily_sync_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._daily_sync_task
+        for task in (self._daily_sync_task, self._profile_retry_task):
+            if task and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        self._profile_retry_task = None
 
         stop_tasks = []
         for profile_name, scheduler in self.profile_schedulers.items():
@@ -427,6 +434,8 @@ class SchedulerClient:
             "bridge_count": len(self.bridge_clients),
             "daily_sync_active": self._daily_sync_task is not None
             and not self._daily_sync_task.done(),
+            "profile_retry_active": self._profile_retry_task is not None
+            and not self._profile_retry_task.done(),
             "coordinator": self._sync_coordinator.get_metrics(),
         }
 
@@ -544,8 +553,91 @@ class SchedulerClient:
 
         log.info("Daily database sync scheduler stopped")
 
+    async def _retry_failed_profiles(self) -> None:
+        """Give each startup failure its own retry schedule."""
+        async with asyncio.TaskGroup() as group:
+            for name in tuple(self.failed_profile_errors):
+                group.create_task(self._retry_profile(name))
+
+    async def _wait_for_retry(self, delay: float) -> bool:
+        """Wait out the backoff unless shutdown interrupts it."""
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.stop_event.wait(), delay)
+        return self._running and not self.stop_event.is_set()
+
+    async def _retry_profile(self, profile_name: str) -> None:
+        """Back off until the profile recovers, is removed, or shutdown is requested."""
+        delay = _PROFILE_RETRY_BASE_DELAY
+        while profile_name in self.failed_profile_errors:
+            if not await self._wait_for_retry(delay):
+                return
+            try:
+                await self._recover_failed_profile(profile_name)
+            except ProfileNotFoundError:
+                self.failed_profile_errors.pop(profile_name, None)
+                return
+            except Exception as exc:
+                log.warning("[%s] Profile retry failed: %s", profile_name, exc)
+            delay = min(delay * 2, _PROFILE_RETRY_MAX_DELAY)
+
+    async def _recover_failed_profile(self, profile_name: str) -> None:
+        """Prepare a missing bridge without holding up healthy profiles' syncs."""
+        config = self.global_config.profiles.get(profile_name)
+        if config is None:
+            raise ProfileNotFoundError(f"Profile '{profile_name}' not found")
+        stop_event = self.stop_event
+
+        def still_failed() -> bool:
+            return (
+                not stop_event.is_set()
+                and profile_name in self.failed_profile_errors
+                and self.global_config.profiles.get(profile_name) is config
+            )
+
+        if not still_failed():
+            return
+
+        try:
+            async with asyncio.timeout(_MAINTENANCE_TIMEOUT):
+                bridge = await self._initialize_bridge_client(profile_name, config)
+        except Exception as exc:
+            if not still_failed():
+                return
+            detail = str(exc).strip() or (
+                "Profile initialization timed out"
+                if isinstance(exc, TimeoutError)
+                else "Failed to initialize profile"
+            )
+            self.failed_profile_errors[profile_name] = detail
+            raise SchedulerUnavailableError(
+                f"Failed to reinitialize profile '{profile_name}': {detail}"
+            ) from exc
+
+        async def install() -> None:
+            # Recovery or a reload can win while we wait for active syncs to finish.
+            if not still_failed():
+                return
+            if self._running:
+                await self._start_profile_scheduler(profile_name, bridge)
+            self.bridge_clients[profile_name] = bridge
+            self.failed_profile_errors.pop(profile_name)
+            self.get_profiles_for_library_provider.cache_clear()
+            log.success("[%s] Profile recovered", profile_name)
+
+        try:
+            if still_failed():
+                await self._sync_coordinator.run_maintenance(
+                    install, timeout_=_MAINTENANCE_TIMEOUT
+                )
+        finally:
+            if self.bridge_clients.get(profile_name) is not bridge:
+                await bridge.close()
+
     async def reinitialize_profile(self, profile_name: str) -> None:
         """Rebuild and restart a single profile bridge and scheduler."""
+        if profile_name in self.failed_profile_errors:
+            await self._recover_failed_profile(profile_name)
+            return
         if profile_name not in self.global_config.profiles:
             raise ProfileNotFoundError(f"Profile '{profile_name}' not found")
 

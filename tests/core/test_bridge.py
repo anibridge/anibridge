@@ -12,7 +12,7 @@ import pytest
 from litestar.connection.request import Request
 
 import anibridge.app.core.bridge as bridge_module
-from anibridge.app.config.settings import SyncRulesConfig
+from anibridge.app.config.settings import ShowProgressMode, SyncRulesConfig
 from anibridge.app.core.bridge import BridgeClient
 from anibridge.app.core.sync.stats import ItemIdentifier, SyncStats
 from anibridge.app.exceptions import MediaTypeError
@@ -212,6 +212,7 @@ def _make_bridge_client(
         "list_provider_config": {},
         "poll_interval": 60,
         "sync_rules": SyncRulesConfig(),
+        "show_progress_mode": ShowProgressMode.BY_COUNT,
         "full_scan": False,
         "empty_sync": False,
         "destructive_sync": False,

@@ -13,7 +13,7 @@ from anibridge.utils.mappings import AnibridgeDescriptorMapping
 from anibridge.utils.types import Comparable
 
 from anibridge.app.config.database import db
-from anibridge.app.config.settings import SyncField, SyncRulesConfig
+from anibridge.app.config.settings import ShowProgressMode, SyncField, SyncRulesConfig
 from anibridge.app.core.animap import AnimapClient
 from anibridge.app.core.sync.cache import SyncCacheManager
 from anibridge.app.core.sync.history import SyncHistoryManager
@@ -79,7 +79,7 @@ class BaseSyncClient[
         full_scan: bool,
         destructive_sync: bool,
         empty_sync: bool = False,
-        index_based_progress: bool = False,
+        show_progress_mode: ShowProgressMode = ShowProgressMode.BY_COUNT,
         search_fallback_threshold: int,
         batch_requests: bool,
         dry_run: bool,
@@ -96,6 +96,7 @@ class BaseSyncClient[
             destructive_sync (bool): Whether sync may remove or decrease list state.
             empty_sync (bool): Whether empty activity should still produce
                 planning entries.
+            show_progress_mode (ShowProgressMode): How to calculate show progress.
             search_fallback_threshold (int): Minimum fuzzy score for search fallback.
             batch_requests (bool): Whether to queue updates for batch submission.
             dry_run (bool): Whether to log changes without applying them.
@@ -112,7 +113,7 @@ class BaseSyncClient[
         self.full_scan = full_scan
         self.destructive_sync = destructive_sync
         self.empty_sync = empty_sync
-        self.index_based_progress = index_based_progress
+        self.show_progress_mode = show_progress_mode
         self.search_fallback_threshold = search_fallback_threshold
         self.batch_requests = batch_requests
         self.dry_run = dry_run

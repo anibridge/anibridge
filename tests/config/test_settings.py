@@ -13,6 +13,7 @@ from anibridge.app.config.settings import (
     AnibridgeProfileConfig,
     BasicAuthConfig,
     ScanMode,
+    ShowProgressMode,
     SyncField,
     SyncRulesConfig,
     SyncRuleTemplateId,
@@ -102,6 +103,23 @@ def test_web_config_normalizes_path_prefix(raw: str, expected: str) -> None:
     config = WebConfig(path_prefix=raw)
 
     assert config.path_prefix == expected
+
+
+@pytest.mark.parametrize(
+    ("global_config", "expected"),
+    [
+        ({}, ShowProgressMode.BY_COUNT),
+        ({"show_progress_mode": "by_number"}, ShowProgressMode.BY_NUMBER),
+    ],
+)
+def test_profile_inherits_show_progress_mode(
+    global_config: dict[str, str], expected: ShowProgressMode
+) -> None:
+    config = AnibridgeConfig.model_validate(
+        {"global_config": global_config, "profiles": {"primary": {}}}
+    )
+
+    assert config.get_profile("primary").show_progress_mode is expected
 
 
 def test_config_profile_inherits_global_values() -> None:

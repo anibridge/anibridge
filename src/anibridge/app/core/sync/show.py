@@ -1,7 +1,7 @@
 """Sync client for episodic shows using provider abstractions."""
 
-from collections import defaultdict
-from collections.abc import Mapping, Sequence, Set
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 
 import msgspec
@@ -15,7 +15,9 @@ from anibridge.utils.mappings import (
 )
 from anibridge.utils.types import MappingDescriptor
 
+from anibridge.app.config.settings import ShowProgressMode
 from anibridge.app.core.sync.base import BaseSyncClient
+from anibridge.app.core.sync.episode_index import EpisodeIndexMap
 from anibridge.app.core.sync.stats import ItemIdentifier
 from anibridge.app.core.sync.targeting import (
     ResolvedListTarget,
@@ -46,6 +48,11 @@ class _ResolvedSeasonTargets(msgspec.Struct):
     targets: tuple[ResolvedListTarget, ...]
 
 
+class _WatchProjection(msgspec.Struct, frozen=True):
+    highest: int | None
+    uncertain: bool
+
+
 type _SeasonPayload = tuple[
     int,
     LibrarySeason,
@@ -57,6 +64,10 @@ type _SeasonPayload = tuple[
 class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode]):
     """Synchronize show items between a library provider and a list provider."""
 
+    @property
+    def _uses_episode_numbers(self) -> bool:
+        return self.show_progress_mode is ShowProgressMode.BY_NUMBER
+
     async def clear_cache(self) -> None:
         """Clear all sync client caches."""
         await super().clear_cache()
@@ -64,6 +75,9 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         self._calculate_progress.cache_clear()
         self._wanted_season_payloads.cache_clear()
         self._resolve_season_targets.cache_clear()
+        self._mapped_season_episodes.cache_clear()
+        self._ambiguous_episode_descriptors.cache_clear()
+        self._project_watched.cache_clear()
         self.__get_wanted_episodes.cache_clear()
         self.__get_wanted_seasons.cache_clear()
         self._filter_history_by_episodes.cache_clear()
@@ -138,6 +152,15 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         self, item: LibraryShow
     ) -> Sequence[tuple[LibrarySeason, Sequence[LibraryEpisode], SyncTarget]]:
         """Resolve explicit search fallback targets for a show."""
+        mapped_seasons = (
+            {
+                resolved.season_index
+                for resolved in await self._resolve_season_targets(item)
+                if any(target.mappings for target in resolved.targets)
+            }
+            if self._uses_episode_numbers
+            else set()
+        )
         groups: dict[str, _SeasonGroup] = {}
         for (
             season_index,
@@ -145,6 +168,8 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
             episodes,
             _descriptors,
         ) in self._wanted_season_payloads(item):
+            if season_index in mapped_seasons:
+                continue
             entry = await self.search_media(item, season)
             if entry is None:
                 continue
@@ -300,6 +325,7 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
             animap_client=self.animap_client,
             list_provider=self.list_provider,
             descriptor_sets=[payload[3] for payload in season_payloads],
+            include_exclusions=self._uses_episode_numbers,
         )
         return tuple(
             _ResolvedSeasonTargets(
@@ -365,10 +391,15 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         target: ResolvedListTarget,
     ) -> list[LibraryEpisode]:
         """Return episodes that should be considered for a resolved target."""
-        filtered = self._filter_episodes_by_ranges(
-            season_episodes,
-            target.mappings,
-        )
+        if self._uses_episode_numbers and target.mappings:
+            eligible, projection = self._mapped_season_episodes(
+                item, season, season_episodes, target.mappings
+            )
+            if projection.uncertain and projection.highest is None:
+                return []
+            filtered = list(eligible)
+        else:
+            filtered = self._filter_episodes_by_ranges(season_episodes, target.mappings)
         if not filtered:
             return []
         if self._should_skip_inactive_mapping_range(item, season, filtered, target):
@@ -418,7 +449,24 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         entry: ListEntry,
         mappings: Sequence[AnibridgeDescriptorMapping] | None = None,
     ) -> ListStatus | None:
-        watched_units = self._calculate_watched_units(grandchild_items, mappings)
+        projection = (
+            await self._project_watched(item, entry, grandchild_items)
+            if self._uses_episode_numbers
+            else None
+        )
+        highest = projection.highest if projection is not None else None
+        if self._uses_episode_numbers and highest is None:
+            mappings = None
+        counted = self._calculate_watched_units(grandchild_items, mappings)
+        total_units = entry.media().total_units
+        watched_units = counted if highest is None else highest
+        if projection is not None:
+            if highest is not None and total_units and highest >= total_units:
+                if projection.uncertain or counted < total_units:
+                    return ListStatus.COMPLETED
+            elif projection.uncertain and entry.status is not None:
+                return entry.status
+
         watched_episode_count = sum(
             1 for episode in grandchild_items if episode.view_count
         )
@@ -430,8 +478,7 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
             episode.on_watching for episode in grandchild_items
         )
         is_finished = len(grandchild_items) == watched_episode_count
-        _total_units = entry.media().total_units
-        is_completed = _total_units is not None and watched_units >= _total_units
+        is_completed = total_units is not None and watched_units >= total_units
 
         # We've watched all required episodes at least once
         if is_completed:
@@ -445,7 +492,7 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
             return ListStatus.CURRENT
 
         # We've stopped watching partway through or have no more available episodes
-        if watched_units:
+        if watched_units or (highest is not None and watched_episode_count):
             # Either the list or library has incomplete data; assume current
             if is_finished:  # and not is_completed
                 return ListStatus.CURRENT
@@ -486,7 +533,7 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
             return item.user_rating
         return None
 
-    @lru_cache(maxsize=1)  # De-duplicate call from status
+    @lru_cache(maxsize=1)
     async def _calculate_progress(
         self,
         *,
@@ -496,13 +543,27 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         entry: ListEntry,
         mappings: Sequence[AnibridgeDescriptorMapping] | None = None,
     ) -> int | None:
-        watched = self._calculate_watched_units(grandchild_items, mappings)
+        projection = (
+            await self._project_watched(item, entry, grandchild_items)
+            if self._uses_episode_numbers
+            else None
+        )
         total_units = entry.media().total_units
-        if not total_units and not self.index_based_progress:
-            total_units = len(grandchild_items)
-        if total_units:
-            return min(watched, total_units)
-        return watched or None
+        if projection is not None and projection.highest is not None:
+            watched = projection.highest
+        else:
+            watched = self._calculate_watched_units(
+                grandchild_items, None if self._uses_episode_numbers else mappings
+            )
+            total_units = total_units or len(grandchild_items)
+        progress = min(watched, total_units) if total_units else watched or None
+        if (
+            projection
+            and projection.uncertain
+            and (entry.progress or 0) >= (progress or 0)
+        ):
+            return entry.progress
+        return progress
 
     async def _calculate_repeats(
         self,
@@ -513,6 +574,16 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         entry: ListEntry,
         mappings: Sequence[AnibridgeDescriptorMapping] | None = None,
     ) -> int | None:
+        if self._uses_episode_numbers:
+            projection = await self._project_watched(item, entry, grandchild_items)
+            total_units = entry.media().total_units
+            if projection is not None and (
+                projection.uncertain
+                or not total_units
+                or self._calculate_watched_units(grandchild_items, mappings)
+                < total_units
+            ):
+                return entry.repeats
         view_counts = [
             episode.view_count for episode in grandchild_items if episode.view_count
         ]
@@ -567,9 +638,6 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         mappings: Sequence[AnibridgeDescriptorMapping] | None,
     ) -> int:
         """Calculate the number of watched units, taking mapping ratios into account."""
-        if self.index_based_progress:
-            return self._calculate_index_watched_units(episodes, mappings)
-
         watched_episodes = [episode for episode in episodes if episode.view_count]
         watched_count = len(watched_episodes)
         if watched_count == 0:
@@ -631,98 +699,86 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         )
         return 1.0 if mapping is None else mapping.source_weight
 
-    def _calculate_index_watched_units(
-        self,
-        episodes: Sequence[LibraryEpisode],
-        mappings: Sequence[AnibridgeDescriptorMapping] | None,
-    ) -> int:
-        """Return the highest watched episode in the target entry's numbering."""
-        watched = [episode for episode in episodes if episode.view_count]
-        if not watched:
-            return 0
-        if not mappings:
-            return len(watched)
-
-        entries_by_source: dict[
-            MappingDescriptor,
-            list[AnibridgeMapping],
-        ] = defaultdict(list)
-        for descriptor_mapping in mappings:
-            entries_by_source[descriptor_mapping.source].extend(
-                descriptor_mapping.mappings
-            )
-        fallback_entries = [
-            entry for entries in entries_by_source.values() for entry in entries
-        ]
-        if not fallback_entries:
-            return len(watched)
-
-        watched_by_season: dict[int, set[int]] = defaultdict(set)
-        for episode in watched:
-            watched_by_season[episode.season_index].add(episode.index)
-
-        indexes = [
-            self._target_index_for_episode(
-                episode, entries_by_source, fallback_entries, watched_by_season
-            )
-            for episode in watched
-        ]
-        mapped = [index for index in indexes if index is not None and index >= 0]
-        # An episode that no mapping range covers still counts as one unit.
-        unmapped = sum(1 for index in indexes if index is None)
-        return max(max(mapped, default=0), unmapped)
-
-    @staticmethod
-    def _target_index_for_episode(
-        episode: LibraryEpisode,
-        entries_by_source: Mapping[MappingDescriptor, Sequence[AnibridgeMapping]],
-        fallback_entries: Sequence[AnibridgeMapping],
-        watched_by_season: Mapping[int, Set[int]],
-    ) -> int | None:
-        """Return the target index, -1 if no unit is earned, or None when unmapped."""
-        source_entries = [
-            entry
-            for descriptor in dict.fromkeys(episode.mapping_descriptors())
-            for entry in entries_by_source.get(descriptor, ())
-        ]
-        mapping = min(
-            (
-                entry
-                for entry in (source_entries or fallback_entries)
-                if entry.source_range.contains(episode.index)
-            ),
-            key=lambda entry: entry.source_range.length or float("inf"),
-            default=None,
-        )
-        if mapping is None:
+    @lru_cache(maxsize=1)
+    async def _project_watched(
+        self, item: LibraryShow, entry: ListEntry, episodes: Sequence[LibraryEpisode]
+    ) -> _WatchProjection | None:
+        """Combine projected watches and uncertainty for this resolved list entry."""
+        media_key = entry.media().key
+        watched_seasons = {
+            episode.season_index for episode in episodes if episode.view_count
+        }
+        projected: list[int] = []
+        uncertain = False
+        for resolved in await self._resolve_season_targets(item):
+            for target in resolved.targets:
+                if target.list_media_key != media_key or not target.mappings:
+                    continue
+                _, projection = self._mapped_season_episodes(
+                    item, resolved.season, resolved.episodes, target.mappings
+                )
+                uncertain |= projection.uncertain
+                if (
+                    resolved.season_index in watched_seasons
+                    and projection.highest is not None
+                ):
+                    projected.append(projection.highest)
+        if not projected and not uncertain:
             return None
+        return _WatchProjection(max(projected, default=None), uncertain)
 
-        offset = episode.index - mapping.source_range.start
-        ratio = 1 if mapping.target_ratio is None else mapping.target_ratio
-        if ratio == 0:
-            # Zero-ratio stub mappings never earn a target unit.
-            return -1
-        if ratio > 1:
-            group = offset // ratio
-            first = mapping.source_range.start + group * ratio
-            watched_indexes = watched_by_season[episode.season_index]
-            if any(
-                index not in watched_indexes for index in range(first, first + ratio)
-            ):
-                return -1
-            position = group
-        elif ratio < 0:
-            span = -ratio
-            position = offset * span + span - 1
-        else:
-            position = offset
+    @lru_cache(maxsize=64)
+    def _mapped_season_episodes(
+        self,
+        item: LibraryShow,
+        season: LibrarySeason,
+        episodes: Sequence[LibraryEpisode],
+        mappings: Sequence[AnibridgeDescriptorMapping],
+    ) -> tuple[tuple[LibraryEpisode, ...], _WatchProjection]:
+        """Separate attributable episodes from watches with ambiguous numbering."""
+        descriptors = (*season.mapping_descriptors(), *item.mapping_descriptors())
+        ambiguous = self._ambiguous_episode_descriptors(item) if season.index else ()
+        if season.index == 0:
+            descriptors = tuple(
+                (provider, entry_id, scope)
+                for provider, entry_id, scope in descriptors
+                if scope == "s0" or (provider == "anidb" and scope == "S")
+            )
+        index_map = EpisodeIndexMap(descriptors, mappings, ambiguous_sources=ambiguous)
+        eligible: list[LibraryEpisode] = []
+        projected: list[int] = []
+        uncertain = False
+        for episode in episodes:
+            if episode.index <= 0:
+                uncertain |= bool(episode.view_count and index_map.has_inclusions)
+            elif index_map.includes(episode.index):
+                index = index_map.project(episode.index)
+                if index is None:
+                    uncertain |= bool(episode.view_count)
+                    continue
+                eligible.append(episode)
+                if episode.view_count:
+                    projected.append(index)
+        return tuple(eligible), _WatchProjection(
+            max(projected, default=None), uncertain
+        )
 
-        for segment in mapping.target_ranges:
-            length = segment.length
-            if length is None or position < length:
-                return segment.start + position
-            position -= length
-        return None
+    @lru_cache(maxsize=32)
+    def _ambiguous_episode_descriptors(
+        self, item: LibraryShow
+    ) -> frozenset[MappingDescriptor]:
+        """Find regular-season descriptors that do not identify a numbering scope."""
+        regular_seasons = [season for season in item.seasons() if season.index > 0]
+        if len(regular_seasons) == 1 and regular_seasons[0].index == 1:
+            return frozenset()
+        uses = Counter(
+            descriptor
+            for season in regular_seasons
+            for descriptor in set(season.mapping_descriptors())
+        )
+        return frozenset(item.mapping_descriptors()) | frozenset(
+            descriptor for descriptor, count in uses.items() if count > 1
+        )
 
     def _debug_log_title(
         self,

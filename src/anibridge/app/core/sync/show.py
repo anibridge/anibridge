@@ -75,6 +75,7 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         self._calculate_progress.cache_clear()
         self._wanted_season_payloads.cache_clear()
         self._resolve_season_targets.cache_clear()
+        self._search_mapping_claims.cache_clear()
         self._mapped_season_episodes.cache_clear()
         self._ambiguous_episode_descriptors.cache_clear()
         self._project_watched.cache_clear()
@@ -152,15 +153,6 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         self, item: LibraryShow
     ) -> Sequence[tuple[LibrarySeason, Sequence[LibraryEpisode], SyncTarget]]:
         """Resolve explicit search fallback targets for a show."""
-        mapped_seasons = (
-            {
-                resolved.season_index
-                for resolved in await self._resolve_season_targets(item)
-                if any(target.mappings for target in resolved.targets)
-            }
-            if self._uses_episode_numbers
-            else set()
-        )
         groups: dict[str, _SeasonGroup] = {}
         for (
             season_index,
@@ -168,8 +160,6 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
             episodes,
             _descriptors,
         ) in self._wanted_season_payloads(item):
-            if season_index in mapped_seasons:
-                continue
             entry = await self.search_media(item, season)
             if entry is None:
                 continue
@@ -213,13 +203,19 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
         if child_item.index == 0:
             return None
 
+        claimed_keys = frozenset()
+        if self._uses_episode_numbers:
+            mapped_seasons, claimed_keys = await self._search_mapping_claims(item)
+            if child_item.index in mapped_seasons:
+                return None
+
         episode_count = len(tuple(child_item.episodes()))
         results = await self.list_provider.search(item.title)
         tv_results: list[ListEntry] = []
         filtered: list[ListEntry] = []
         for entry in results:
             media = entry.media()
-            if media.media_type != ListMediaType.TV:
+            if media.media_type != ListMediaType.TV or media.key in claimed_keys:
                 continue
             tv_results.append(entry)
             if media.total_units is None or media.total_units == episode_count:
@@ -230,6 +226,40 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
             filtered or tv_results,
             self.search_fallback_threshold,
         )
+
+    @lru_cache(maxsize=32)
+    async def _search_mapping_claims(
+        self, item: LibraryShow
+    ) -> tuple[frozenset[int], frozenset[str]]:
+        """Find seasons and destinations that explicit mappings reserve from search."""
+        resolved_seasons = await self._resolve_season_targets(item)
+        mapped_seasons = set[int]()
+        claimed_keys = set[str]()
+        for resolved in resolved_seasons:
+            for target in resolved.targets:
+                if target.mappings:
+                    mapped_seasons.add(resolved.season_index)
+                    claimed_keys.add(target.list_media_key)
+
+        scanned_seasons = {resolved.season_index for resolved in resolved_seasons}
+        inactive_descriptors = tuple(
+            descriptor
+            for season in item.seasons()
+            if season.index not in scanned_seasons
+            for descriptor in season.mapping_descriptors()
+        )
+        if inactive_descriptors:
+            [targets] = await resolve_list_targets_batch(
+                animap_client=self.animap_client,
+                list_provider=self.list_provider,
+                descriptor_sets=[inactive_descriptors],
+                include_exclusions=True,
+            )
+            claimed_keys.update(
+                target.list_media_key for target in targets if target.mappings
+            )
+
+        return frozenset(mapped_seasons), frozenset(claimed_keys)
 
     @staticmethod
     def _mapping_signature(
@@ -777,7 +807,9 @@ class ShowSyncClient(BaseSyncClient[LibraryShow, LibrarySeason, LibraryEpisode])
             for descriptor in set(season.mapping_descriptors())
         )
         return frozenset(item.mapping_descriptors()) | frozenset(
-            descriptor for descriptor, count in uses.items() if count > 1
+            descriptor
+            for descriptor, count in uses.items()
+            if count > 1 or (descriptor[0] == "anidb" and descriptor[2] == "R")
         )
 
     def _debug_log_title(

@@ -9,13 +9,16 @@ ENV UV_LINK_MODE=copy \
 
 WORKDIR /app
 
-RUN apk add --no-cache git
-
-COPY ./src ./LICENSE ./README.md /app/
-
+# Install dependencies first so lockfile changes alone invalidate this layer.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock,ro \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml,ro \
+    uv sync --frozen --no-dev --no-install-project
+
+COPY ./src ./LICENSE ./README.md ./pyproject.toml /app/
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=bind,source=uv.lock,target=uv.lock,ro \
     uv sync --frozen --no-dev && \
     find /venv -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null
 
@@ -63,7 +66,11 @@ ENV PATH=/venv/bin:$PATH \
 
 WORKDIR /app
 
-COPY . /app
+# Runtime payload only — avoid shipping frontend sources / tooling via COPY .
+COPY ./main.py ./pyproject.toml ./alembic.ini /app/
+COPY ./src /app/src
+COPY ./alembic /app/alembic
+COPY ./.git /app/.git
 COPY ./scripts/docker_init.sh /init
 
 COPY --from=python-builder /venv /venv

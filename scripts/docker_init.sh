@@ -28,7 +28,7 @@ else
     adduser -u "$PUID" -G "$APP_GROUP" -s /bin/sh -D "$APP_USER"
 fi
 
-chown -R "$PUID:$PGID" /app
+# App tree stays root-owned and is executed via su-exec; only /config is writable.
 if [ -d "/config" ]; then
     chown -R "$PUID:$PGID" /config
 fi
